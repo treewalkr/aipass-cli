@@ -147,7 +147,7 @@ def test_execute_tool_bash(tmp_path):
 
 
 def test_execute_tool_unknown_and_missing_args(tmp_path):
-    assert execute_tool(ToolCall("edit", {}), tmp_path).output == "Unknown tool: edit"
+    assert execute_tool(ToolCall("frobnicate", {}), tmp_path).output == "Unknown tool: frobnicate"
     missing = execute_tool(ToolCall("read", {}), tmp_path)
     assert missing.output == "Missing required argument: path"
     assert missing.is_error

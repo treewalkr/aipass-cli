@@ -16,6 +16,14 @@ def isolated_settings(tmp_path, monkeypatch):
     return path
 
 
+@pytest.fixture(autouse=True)
+def isolated_transcripts(tmp_path, monkeypatch):
+    """Keep every test away from the real ~/.cache/aipass-cli/transcripts/."""
+    path = tmp_path / "transcripts"
+    monkeypatch.setattr("aipass_cli.cli.TRANSCRIPT_DIR", path)
+    return path
+
+
 class _FakeAuth:
     def get_state(self):
         return None

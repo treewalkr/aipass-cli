@@ -134,3 +134,42 @@ def test_main_rejects_non_positive_max_steps(workdir, use_fake, capsys):
     assert cli.main(["-p", "x", "--max-steps", "0"]) == 2
     assert "--max-steps must be >= 1" in capsys.readouterr().out
     assert fake.instances == []
+
+
+def _toolbar_plain(state, width=100) -> str:
+    return "".join(text for _, text in cli._toolbar_text(state, width))
+
+
+def test_toolbar_shows_mode_model_and_effort():
+    from rich.console import Console
+
+    from aipass_cli.models import DEFAULT_MODELS
+
+    state = cli.ChatState(client=None, console=Console(), agent_mode=True)
+    state.current_model = DEFAULT_MODELS[2]
+    state.effort = EFFORT_LEVELS[5]
+    line = _toolbar_plain(state)
+    assert line.startswith("▸▸ agent mode on (shift+tab to toggle) · web on")
+    assert line.rstrip().endswith("Gemini 4 Hydrogen · ◐ high · /effort")
+    assert len(line) == 99  # padded to the terminal width, minus one column
+
+    state.agent_mode = False
+    state.web_search = False
+    assert _toolbar_plain(state).startswith("▸▸ plain chat (shift+tab to toggle) · web off")
+
+
+def test_shift_tab_toggles_agent_mode():
+    from types import SimpleNamespace
+
+    from prompt_toolkit.keys import Keys
+    from rich.console import Console
+
+    state = cli.ChatState(client=None, console=Console(), agent_mode=True)
+    kb = cli._make_key_bindings(state)
+    bindings = kb.get_bindings_for_keys((Keys.BackTab,))
+    assert len(bindings) == 1
+    event = SimpleNamespace(app=SimpleNamespace(invalidate=lambda: None))
+    bindings[0].handler(event)
+    assert state.agent_mode is False
+    bindings[0].handler(event)
+    assert state.agent_mode is True

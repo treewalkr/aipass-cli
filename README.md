@@ -33,7 +33,7 @@ ge
 
 ## Agent mode
 
-Agent mode is **on by default**: Gemini can use three local tools in your working directory, so it can read code, edit files and run commands to finish a task. Use `--no-agent` (or `/agent` in the chat) for plain chat, where your text is sent as typed and the model has no tools.
+Agent mode is **on by default**: Gemini can use six local tools in your working directory, so it can read code, edit files and run commands to finish a task. Use `--no-agent` (or `/agent` in the chat) for plain chat, where your text is sent as typed and the model has no tools.
 
 ```bash
 # One-shot task; write/bash ask for confirmation on a TTY
@@ -51,12 +51,16 @@ In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets t
 | Tool | Arguments | Notes |
 |---|---|---|
 | `read` | `{"path", "offset"?, "limit"?}` | Line-numbered slice; always allowed |
+| `grep` | `{"pattern", "path"?, "glob"?, "ignore_case"?}` | Regex search over files (skips `.git`, `.venv`, `node_modules`, binaries); always allowed |
+| `glob` | `{"pattern", "path"?}` | Lists files, e.g. `src/**/*.py`; always allowed |
+| `edit` | `{"path", "old_string", "new_string", "replace_all"?}` | Exact string replacement; `old_string` must be unique unless `replace_all`; needs approval |
 | `write` | `{"path", "content"}` | Creates or overwrites the whole file; needs approval |
 | `bash` | `{"command", "timeout"?}` | Runs in the working directory (default 30s, max 600s); needs approval |
 
-- **Approval:** `write` and `bash` run only after a `y` answer on the terminal, or with `--yes`. Without a TTY they are denied, and the denial goes back to the model.
+- **Approval:** `edit`, `write` and `bash` run only after a `y` answer on the terminal, or with `--yes`. Without a TTY they are denied, and the denial goes back to the model.
 - **Step cap:** `--max-steps N` (default 12) limits model turns per task; the loop stops before running the tool calls of the last step.
 - **Prompt injection:** with web grounding on, text from web pages reaches the model and could ask it to run a command. Use `--no-web` whenever you use `--yes`.
+- **Transcripts:** every agent task is saved as JSONL in `~/.cache/aipass-cli/transcripts/` (the last 200 are kept, files are readable only by you) with each prompt, reply, tool call, result and timing. The path is printed at the end of the task; `--no-transcript` turns this off.
 - The protocol is tag-based (`<tool_call>` / `<tool_result>` in the message text), and each tool result is capped at 2000 lines / 50KB.
 
 ## Interactive commands
@@ -65,7 +69,7 @@ In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets t
 |---|---|
 | `/model [name\|#]` | List or switch models (`auto`, `neon`, `hydrogen`, `carbon`, `argon`, `3.8-flash`, `3.5-flash`, `3.1-pro`) |
 | `/effort [level\|#]` | Set thinking effort level (`auto`, `off`, `minimal`, `low`, `medium`, `high`) |
-| `/agent` | Toggle agent mode (local `read` / `write` / `bash` tools) |
+| `/agent` | Toggle agent mode (local `read` / `grep` / `glob` / `edit` / `write` / `bash` tools); Shift+Tab also toggles |
 | `/max-steps <n>` | Set the agent step cap (default 12) |
 | `/new` | Start a fresh conversation |
 | `/sessions` | List recent Gemini Enterprise sessions |

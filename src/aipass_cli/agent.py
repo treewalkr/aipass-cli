@@ -1,4 +1,4 @@
-"""Agent mode: a prompt-based local tool loop (read / write / bash) over Gemini Enterprise.
+"""Agent mode: a prompt-based local tool loop over Gemini Enterprise.
 
 The model writes ``<tool_call name="...">{json}</tool_call>`` tags in its reply; this
 module parses them, runs the tools locally and sends the results back in
@@ -7,11 +7,13 @@ module parses them, runs the tools locally and sends the results back in
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
 import signal
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
@@ -21,6 +23,7 @@ from .stream_parser import StreamEvent
 
 if TYPE_CHECKING:
     from .client import GeminiEnterpriseClient
+    from .transcript import Transcript
 
 AGENT_PREAMBLE = """\
 You are connected to a local coding-agent client (aipass-cli) running in the user's terminal. \
@@ -31,7 +34,10 @@ how you read files and run commands, so never say you lack file or terminal acce
 
 Tools:
 - read: read lines of a text file. Arguments: {"path": string, "offset"?: integer (first line, 1-based, default 1), "limit"?: integer (default 2000)}
-- write: create or overwrite a file. Arguments: {"path": string, "content": string}
+- edit: replace an exact string in an existing file. Arguments: {"path": string, "old_string": string, "new_string": string, "replace_all"?: boolean (default false)}. old_string must match the file exactly (including indentation) and be unique unless replace_all is true.
+- write: create a new file or overwrite a whole file. Arguments: {"path": string, "content": string}
+- grep: search file contents with a regular expression. Arguments: {"pattern": string, "path"?: string (default "."), "glob"?: string (file name filter, e.g. "*.py"), "ignore_case"?: boolean}
+- glob: list files matching a pattern. Arguments: {"pattern": string (e.g. "src/**/*.py"), "path"?: string (default ".")}
 - bash: run a shell command in the working directory. Arguments: {"command": string, "timeout"?: integer (seconds, default 30)}
 Working directory: {cwd}
 
@@ -39,16 +45,26 @@ To call a tool, output one tag per call with JSON arguments, outside any code bl
 <tool_call name="read">{"path": "src/app.py", "offset": 1, "limit": 80}</tool_call>
 You may output several tool_call tags in one reply; they run in order. Continue calling \
 tools until the task is done, then answer in plain text with no tool_call tags. Read a file \
-before changing it, and pass offset and limit for large files.
+before changing it, and pass offset and limit for large files. Prefer edit over write for \
+changes to existing files, and grep/glob over bash for finding code.
 
 Language: write every reply in English. A task written in another language is NOT a request \
 to answer in that language; switch languages only when the user explicitly names one (for \
 example "answer in Thai")."""
 
 TOOL_CALL_RE = re.compile(r'<tool_call\s+name="([^"]+)"\s*>(.*?)</tool_call>', re.DOTALL)
+_OPEN_TAG_RE = re.compile(r'<tool_call\s+name="([^"]+)"\s*>')
+_CLOSE_TAG = "</tool_call>"
+_FENCE_RE = re.compile(r"^[ \t]*```.*?^[ \t]*```[ \t]*$", re.DOTALL | re.MULTILINE)
+_JSON = json.JSONDecoder()
 
-TOOL_NAMES = ("read", "write", "bash")
-NEEDS_APPROVAL = ("write", "bash")
+TOOL_NAMES = ("read", "edit", "write", "grep", "glob", "bash")
+NEEDS_APPROVAL = ("edit", "write", "bash")
+SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
+             ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build"}
+MAX_MATCHES = 200
+MAX_GLOB_RESULTS = 500
+MAX_SEARCH_FILE_BYTES = 2_000_000
 MAX_LINES = 2000
 MAX_BYTES = 50_000
 DEFAULT_BASH_TIMEOUT = 30
@@ -88,6 +104,7 @@ class AgentRunResult:
     steps: int
     final_text: str
     tool_calls: list[ToolCall] = field(default_factory=list)
+    stop_reason: str = "done"  # "done" | "max_steps"
 
 
 Approver = Callable[[ToolCall], bool]
@@ -96,22 +113,70 @@ Approver = Callable[[ToolCall], bool]
 # --- protocol ----------------------------------------------------------------------
 
 
-def parse_tool_calls(text: str) -> list[ToolCall]:
-    calls: list[ToolCall] = []
-    for match in TOOL_CALL_RE.finditer(text):
-        name, body = match.group(1), match.group(2)
+def _scan_tool_calls(text: str) -> list[tuple[ToolCall, int, int]]:
+    """Find tool calls with their (start, end) spans.
+
+    The JSON body is read with a real JSON decoder, so ``</tool_call>`` inside a string
+    argument does not end the tag. Tags inside fenced code blocks are examples, not calls.
+    """
+    fences = [m.span() for m in _FENCE_RE.finditer(text)]
+    found: list[tuple[ToolCall, int, int]] = []
+    pos = 0
+    while True:
+        m = _OPEN_TAG_RE.search(text, pos)
+        if m is None:
+            break
+        if any(a <= m.start() < b for a, b in fences):
+            pos = m.end()
+            continue
+        name, body_start = m.group(1), m.end()
+        idx = body_start
+        while idx < len(text) and text[idx].isspace():
+            idx += 1
         try:
-            args = json.loads(body)
+            args, json_end = _JSON.raw_decode(text, idx)
         except json.JSONDecodeError as exc:
-            calls.append(ToolCall(name, {}, f"Invalid JSON in tool_call: {exc.msg}"))
+            close = text.find(_CLOSE_TAG, body_start)
+            if close == -1:
+                found.append((ToolCall("parse_error", {}, "Unclosed <tool_call> tag"), m.start(), len(text)))
+                break
+            error = f"Invalid JSON in tool_call: {exc.msg}"
+            found.append((ToolCall(name, {}, error), m.start(), close + len(_CLOSE_TAG)))
+            pos = close + len(_CLOSE_TAG)
             continue
-        if not isinstance(args, dict):
-            calls.append(ToolCall(name, {}, "Invalid JSON in tool_call: expected an object"))
+        after = json_end
+        while after < len(text) and text[after].isspace():
+            after += 1
+        if text.startswith(_CLOSE_TAG, after):
+            end = after + len(_CLOSE_TAG)
+            if isinstance(args, dict):
+                found.append((ToolCall(name, args), m.start(), end))
+            else:
+                error = "Invalid JSON in tool_call: expected an object"
+                found.append((ToolCall(name, {}, error), m.start(), end))
+            pos = end
             continue
-        calls.append(ToolCall(name, args))
-    if not calls and "<tool_call" in text:
-        return [ToolCall("parse_error", {}, "Unclosed <tool_call> tag")]
-    return calls
+        close = text.find(_CLOSE_TAG, json_end)
+        if close == -1:
+            found.append((ToolCall("parse_error", {}, "Unclosed <tool_call> tag"), m.start(), len(text)))
+            break
+        error = "Invalid JSON in tool_call: extra text after the JSON object"
+        found.append((ToolCall(name, {}, error), m.start(), close + len(_CLOSE_TAG)))
+        pos = close + len(_CLOSE_TAG)
+    return found
+
+
+def parse_tool_calls(text: str) -> list[ToolCall]:
+    return [call for call, _, _ in _scan_tool_calls(text)]
+
+
+def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    out, pos = [], 0
+    for a, b in spans:
+        out.append(text[pos:a])
+        pos = b
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def format_tool_results(results: list[ToolResult]) -> str:
@@ -211,6 +276,133 @@ def _tool_write(args: dict[str, Any], cwd: Path) -> ToolResult:
     return ToolResult("write", f"Wrote {len(content.encode('utf-8'))} bytes to {path}")
 
 
+def _optional_bool(args: dict[str, Any], name: str) -> bool:
+    value = args.get(name, False)
+    if not isinstance(value, bool):
+        raise _ArgError(f"{name} must be a boolean")
+    return value
+
+
+def _tool_edit(args: dict[str, Any], cwd: Path) -> ToolResult:
+    path = _resolve_path(_require_str(args, "path"), cwd)
+    old = _require_str(args, "old_string")
+    new = _require_str(args, "new_string")
+    replace_all = _optional_bool(args, "replace_all")
+    if not old:
+        raise _ArgError("old_string must not be empty (use write to create a file)")
+    if old == new:
+        raise _ArgError("old_string and new_string are identical")
+    if not path.exists():
+        return ToolResult("edit", f"File not found: {path}", True)
+    if not path.is_file():
+        return ToolResult("edit", f"Not a file: {path}", True)
+    try:
+        content = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return ToolResult("edit", f"Not a UTF-8 text file: {path}", True)
+    count = content.count(old)
+    if count == 0:
+        return ToolResult(
+            "edit",
+            f"old_string not found in {path}. Read the file and copy the text exactly, "
+            "including whitespace.",
+            True,
+        )
+    if count > 1 and not replace_all:
+        return ToolResult(
+            "edit",
+            f"old_string occurs {count} times in {path}. Add surrounding lines to make it "
+            "unique, or set replace_all to true.",
+            True,
+        )
+    updated = content.replace(old, new) if replace_all else content.replace(old, new, 1)
+    path.write_text(updated, encoding="utf-8")
+    replaced = count if replace_all else 1
+    noun = "occurrence" if replaced == 1 else "occurrences"
+    return ToolResult("edit", f"Edited {path}: replaced {replaced} {noun}")
+
+
+def _walk_files(base: Path):
+    """Yield files under ``base`` in sorted order, skipping VCS, venv and cache dirs."""
+    if base.is_file():
+        yield base
+        return
+    for root, dirs, files in os.walk(base):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+        for name in sorted(files):
+            yield Path(root) / name
+
+
+def _display_path(path: Path, cwd: Path) -> str:
+    try:
+        return str(path.relative_to(cwd.resolve()))
+    except ValueError:
+        return str(path)
+
+
+def _tool_grep(args: dict[str, Any], cwd: Path) -> ToolResult:
+    pattern = _require_str(args, "pattern")
+    base = _resolve_path(args.get("path", ".") if isinstance(args.get("path", "."), str) else ".", cwd)
+    name_glob = args.get("glob")
+    if name_glob is not None and not isinstance(name_glob, str):
+        raise _ArgError("glob must be a string")
+    flags = re.IGNORECASE if _optional_bool(args, "ignore_case") else 0
+    try:
+        regex = re.compile(pattern, flags)
+    except re.error as exc:
+        return ToolResult("grep", f"Invalid regular expression: {exc}", True)
+    if not base.exists():
+        return ToolResult("grep", f"Path not found: {base}", True)
+
+    matches: list[str] = []
+    total = 0
+    for file in _walk_files(base):
+        if name_glob and not fnmatch.fnmatch(file.name, name_glob):
+            continue
+        try:
+            if file.stat().st_size > MAX_SEARCH_FILE_BYTES:
+                continue
+            data = file.read_bytes()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:
+            continue  # binary
+        text = data.decode("utf-8", errors="replace")
+        for n, line in enumerate(text.splitlines(), start=1):
+            if regex.search(line):
+                total += 1
+                if len(matches) < MAX_MATCHES:
+                    shown = line if len(line) <= 300 else line[:300] + "…"
+                    matches.append(f"{_display_path(file, cwd)}:{n}:{shown}")
+    if not matches:
+        return ToolResult("grep", "No matches.")
+    out = "\n".join(matches)
+    if total > len(matches):
+        out += f"\n[truncated: showed {len(matches)} of {total} matches; narrow the pattern or path]"
+    return ToolResult("grep", out)
+
+
+def _tool_glob(args: dict[str, Any], cwd: Path) -> ToolResult:
+    pattern = _require_str(args, "pattern")
+    base = _resolve_path(args.get("path", ".") if isinstance(args.get("path", "."), str) else ".", cwd)
+    if not base.is_dir():
+        return ToolResult("glob", f"Not a directory: {base}", True)
+    if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+        raise _ArgError("pattern must be relative to path and must not contain '..'")
+    results: list[str] = []
+    for match in sorted(base.glob(pattern)):
+        rel_parts = match.relative_to(base).parts
+        if not match.is_file() or any(part in SKIP_DIRS for part in rel_parts):
+            continue
+        results.append(_display_path(match, cwd))
+    if not results:
+        return ToolResult("glob", "No files matched.")
+    out = "\n".join(results[:MAX_GLOB_RESULTS])
+    if len(results) > MAX_GLOB_RESULTS:
+        out += f"\n[truncated: showed {MAX_GLOB_RESULTS} of {len(results)} files]"
+    return ToolResult("glob", out)
+
+
 def _as_text(value: str | bytes | None) -> str:
     if value is None:
         return ""
@@ -268,7 +460,10 @@ def _tool_bash(args: dict[str, Any], cwd: Path) -> ToolResult:
 
 _TOOLS: dict[str, Callable[[dict[str, Any], Path], ToolResult]] = {
     "read": _tool_read,
+    "edit": _tool_edit,
     "write": _tool_write,
+    "grep": _tool_grep,
+    "glob": _tool_glob,
     "bash": _tool_bash,
 }
 
@@ -307,52 +502,110 @@ def run_agent_turn(
     session_name: str,
     approve: Approver | None = None,
     on_event: Callable[[StreamEvent], None] | None = None,
+    transcript: Transcript | None = None,
 ) -> AgentRunResult:
     def emit(kind: str, text: str) -> None:
         if on_event is not None:
             on_event(StreamEvent(kind=kind, text=text))
+
+    def log(type_: str, **fields: Any) -> None:
+        if transcript is not None:
+            transcript.record(type_, **fields)
 
     cwd = Path(config.cwd)
     preamble = AGENT_PREAMBLE.replace("{cwd}", str(cwd.resolve()))
     message = f"{preamble}\n\nTask: {prompt}"
     executed: list[ToolCall] = []
     step = 0
+    log(
+        "task_start",
+        prompt=prompt,
+        cwd=str(cwd.resolve()),
+        session_name=session_name,
+        model_id=config.model_id,
+        effort=config.effort.slug if config.effort else None,
+        web_search=config.web_search,
+        max_steps=config.max_steps,
+        auto_approve=config.auto_approve,
+    )
 
-    while True:
-        step += 1
-        emit("agent_step", f"Step {step}/{config.max_steps}")
+    def finish(result: AgentRunResult) -> AgentRunResult:
+        log(
+            "task_end",
+            steps=result.steps,
+            stop_reason=result.stop_reason,
+            tool_calls=len(result.tool_calls),
+            final_text=result.final_text,
+        )
+        return result
 
-        chunks: list[str] = []
-        for ev in client.stream_message(
-            message,
-            session_name=session_name,
-            model_id=config.model_id,
-            web_search=config.web_search,
-            effort=config.effort,
-        ):
-            if ev.kind == "text":
-                chunks.append(ev.text)
-            elif ev.kind == "error":
-                raise AgentError(ev.text)
-        text = "".join(chunks)
+    try:
+        while True:
+            step += 1
+            emit("agent_step", f"Step {step}/{config.max_steps}")
+            log("model_request", step=step, message=message)
 
-        calls = parse_tool_calls(text)
-        if not calls:
-            return AgentRunResult(steps=step, final_text=text, tool_calls=executed)
-        if step >= config.max_steps:
-            final = f"{text}\n\n[agent stopped: max steps ({step}) reached]"
-            return AgentRunResult(steps=step, final_text=final, tool_calls=executed)
+            started = time.monotonic()
+            chunks: list[str] = []
+            for ev in client.stream_message(
+                message,
+                session_name=session_name,
+                model_id=config.model_id,
+                web_search=config.web_search,
+                effort=config.effort,
+            ):
+                if ev.kind == "text":
+                    chunks.append(ev.text)
+                elif ev.kind == "error":
+                    raise AgentError(ev.text)
+            text = "".join(chunks)
+            log("model_reply", step=step, text=text, elapsed_s=round(time.monotonic() - started, 3))
 
-        narration = TOOL_CALL_RE.sub("", text).strip()
-        if narration:
-            emit("agent_narration", narration)
+            scanned = _scan_tool_calls(text)
+            calls = [c for c, _, _ in scanned]
+            if not calls:
+                return finish(AgentRunResult(steps=step, final_text=text, tool_calls=executed))
+            if step >= config.max_steps:
+                final = f"{text}\n\n[agent stopped: max steps ({step}) reached]"
+                return finish(
+                    AgentRunResult(
+                        steps=step, final_text=final, tool_calls=executed, stop_reason="max_steps"
+                    )
+                )
 
-        results: list[ToolResult] = []
-        for call in calls:
-            args_json = json.dumps(call.args, ensure_ascii=False, sort_keys=True)[:200]
-            emit("agent_tool", f"{call.name} {args_json}")
-            results.append(
-                execute_tool(call, cwd, auto_approve=config.auto_approve, approve=approve)
-            )
-            executed.append(call)
-        message = format_tool_results(results)
+            narration = _strip_spans(text, [(a, b) for _, a, b in scanned]).strip()
+            if narration:
+                emit("agent_narration", narration)
+
+            results: list[ToolResult] = []
+            for call in calls:
+                args_json = json.dumps(call.args, ensure_ascii=False, sort_keys=True)[:200]
+                emit("agent_tool", f"{call.name} {args_json}")
+                log("tool_call", step=step, name=call.name, args=call.args, error=call.error)
+                started = time.monotonic()
+                result = execute_tool(
+                    call, cwd, auto_approve=config.auto_approve, approve=approve
+                )
+                log(
+                    "tool_result",
+                    step=step,
+                    name=result.name,
+                    output=result.output,
+                    is_error=result.is_error,
+                    elapsed_s=round(time.monotonic() - started, 3),
+                )
+                results.append(result)
+                executed.append(call)
+            message = format_tool_results(results)
+    except KeyboardInterrupt:
+        log("task_end", steps=step, stop_reason="interrupted", tool_calls=len(executed))
+        raise
+    except Exception as exc:
+        log(
+            "task_end",
+            steps=step,
+            stop_reason="error",
+            tool_calls=len(executed),
+            error=f"{type(exc).__name__}: {exc}",
+        )
+        raise

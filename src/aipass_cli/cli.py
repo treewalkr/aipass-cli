@@ -13,9 +13,11 @@ from typing import Callable, Iterable
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
-from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.application import get_app_or_none
+from prompt_toolkit.formatted_text import HTML, FormattedText
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.styles import Style
 from rich.console import Console, Group
 from rich.live import Live
 from rich.markdown import Markdown
@@ -37,6 +39,7 @@ from .models import (
 )
 from .settings import SETTINGS_FILE, load_settings, save_settings
 from .stream_parser import StreamEvent
+from .transcript import TRANSCRIPT_DIR, Transcript
 
 HISTORY_FILE = DEFAULT_CACHE_DIR / "history"
 
@@ -115,6 +118,7 @@ class ChatState:
     show_thinking: bool = False
     recent_sessions: list[SessionSummary] = field(default_factory=list)
     agent_mode: bool = False
+    save_transcripts: bool = True
     max_steps: int = 12
 
 
@@ -539,13 +543,20 @@ def _run_oneshot(
 
 
 def _make_approver() -> Callable[[ToolCall], bool]:
-    """Ask on the terminal before running write/bash; deny when there is no TTY."""
+    """Ask on the terminal before running edit/write/bash; deny when there is no TTY."""
 
     def approve(call: ToolCall) -> bool:
         if not sys.stdin.isatty():
             return False
         if call.name == "bash":
             summary = f"bash: {call.args.get('command', '')}"
+        elif call.name == "edit":
+            old = call.args.get("old_string", "")
+            new = call.args.get("new_string", "")
+            old_n = len(old.splitlines()) if isinstance(old, str) else 0
+            new_n = len(new.splitlines()) if isinstance(new, str) else 0
+            every = " (all occurrences)" if call.args.get("replace_all") is True else ""
+            summary = f"edit {call.args.get('path', '')} (-{old_n} +{new_n} lines){every}"
         else:
             content = call.args.get("content", "")
             size = len(content.encode("utf-8")) if isinstance(content, str) else 0
@@ -576,6 +587,17 @@ def _make_agent_renderer(console: Console, interactive: bool) -> Callable[[Strea
     return render
 
 
+def _new_transcript(enabled: bool) -> Transcript | None:
+    return Transcript.create(TRANSCRIPT_DIR) if enabled else None
+
+
+def _short_path(path: Path) -> str:
+    try:
+        return "~/" + str(path.relative_to(Path.home()))
+    except ValueError:
+        return str(path)
+
+
 def _stream_agent_turn(state: ChatState, prompt: str) -> None:
     if not state.session_name:
         with state.console.status("[dim]Creating session…[/dim]"):
@@ -590,6 +612,7 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
         effort=state.effort,
     )
     start = time.monotonic()
+    transcript = _new_transcript(state.save_transcripts)
     state.console.print()
     try:
         result = run_agent_turn(
@@ -599,17 +622,26 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
             session_name=state.session_name,
             approve=_make_approver(),
             on_event=_make_agent_renderer(state.console, interactive=True),
+            transcript=transcript,
         )
     except KeyboardInterrupt:
         state.console.print("[dim]Agent turn interrupted.[/dim]\n")
         return
+    finally:
+        if transcript is not None:
+            transcript.close()
     if result.final_text.strip():
         state.console.print(Markdown(result.final_text))
     elapsed = time.monotonic() - start
-    state.console.print(
-        f"[dim]{state.current_model.display_name} · agent · {result.steps} steps · "
-        f"{len(result.tool_calls)} tool calls · {elapsed:.1f}s[/dim]\n"
+    footer = Text(
+        f"{state.current_model.display_name} · agent · {result.steps} steps · "
+        f"{len(result.tool_calls)} tool calls · {elapsed:.1f}s",
+        style="dim",
     )
+    if transcript is not None:
+        footer.append(f" · log {_short_path(transcript.path)}", style="dim")
+    state.console.print(footer)
+    state.console.print()
 
 
 def _run_agent_oneshot(
@@ -620,6 +652,7 @@ def _run_agent_oneshot(
     config: AgentConfig,
     session_name: str | None,
     keep_session: bool,
+    save_transcript: bool = True,
 ) -> int:
     created_temp = False
     active_session = session_name
@@ -628,6 +661,7 @@ def _run_agent_oneshot(
         created_temp = not keep_session
 
     is_tty = sys.stdout.isatty()
+    transcript = _new_transcript(save_transcript)
     try:
         result = run_agent_turn(
             client,
@@ -636,7 +670,11 @@ def _run_agent_oneshot(
             session_name=active_session,
             approve=_make_approver(),
             on_event=_make_agent_renderer(console, interactive=is_tty),
+            transcript=transcript,
         )
+        if transcript is not None:
+            sys.stderr.write(f"[transcript] {transcript.path}\n")
+            sys.stderr.flush()
         if is_tty:
             console.print(Markdown(result.final_text))
         else:
@@ -644,6 +682,8 @@ def _run_agent_oneshot(
             sys.stdout.flush()
         return 0
     finally:
+        if transcript is not None:
+            transcript.close()
         if created_temp and active_session:
             try:
                 client.delete_session(active_session)
@@ -651,8 +691,58 @@ def _run_agent_oneshot(
                 pass
 
 
-def _make_key_bindings() -> KeyBindings:
+TOOLBAR_STYLE = Style.from_dict(
+    {
+        "bottom-toolbar": "noreverse bg:default",
+        "tb.agent": "ansiyellow bold",
+        "tb.plain": "ansibrightblack bold",
+        "tb.dim": "ansibrightblack",
+        "tb.on": "ansigreen",
+        "tb.effort": "ansicyan",
+    }
+)
+
+
+def _toolbar_text(state: ChatState, width: int) -> FormattedText:
+    """Claude Code-style status line: mode on the left, model and effort on the right."""
+    if state.agent_mode:
+        mode = [("class:tb.agent", "▸▸ agent mode on")]
+    else:
+        mode = [("class:tb.plain", "▸▸ plain chat")]
+    web_style = "class:tb.on" if state.web_search else "class:tb.dim"
+    left = mode + [
+        ("class:tb.dim", " (shift+tab to toggle) · web "),
+        (web_style, "on" if state.web_search else "off"),
+    ]
+    effort_style = "class:tb.dim" if state.effort.slug == "auto" else "class:tb.effort"
+    right = [
+        ("class:tb.dim", f"{state.current_model.display_name} · "),
+        (effort_style, f"◐ {state.effort.slug}"),
+        ("class:tb.dim", " · /effort"),
+    ]
+    used = sum(len(t) for _, t in left) + sum(len(t) for _, t in right)
+    gap = max(2, width - used - 1)
+    return FormattedText(left + [("", " " * gap)] + right)
+
+
+def _make_toolbar(state: ChatState) -> Callable[[], FormattedText]:
+    def toolbar() -> FormattedText:
+        app = get_app_or_none()
+        width = app.output.get_size().columns if app else 80
+        return _toolbar_text(state, width)
+
+    return toolbar
+
+
+def _make_key_bindings(state: ChatState | None = None) -> KeyBindings:
     kb = KeyBindings()
+
+    if state is not None:
+
+        @kb.add("s-tab")
+        def _toggle_agent(event) -> None:
+            state.agent_mode = not state.agent_mode
+            event.app.invalidate()
 
     @kb.add("escape", "enter")
     def _insert_newline(event) -> None:
@@ -746,6 +836,12 @@ def _build_parser() -> argparse.ArgumentParser:
         default=12,
         help="Agent mode: maximum model turns per task (default 12).",
     )
+    parser.add_argument(
+        "--no-transcript",
+        action="store_true",
+        help="Agent mode: don't save a JSONL transcript of each task "
+        "(default: ~/.cache/aipass-cli/transcripts/).",
+    )
     return parser
 
 
@@ -838,6 +934,7 @@ def main(argv: list[str] | None = None) -> int:
                         config=agent_config,
                         session_name=session_full_name,
                         keep_session=args.keep_session,
+                        save_transcript=not args.no_transcript,
                     )
                 return _run_oneshot(
                     client,
@@ -861,6 +958,7 @@ def main(argv: list[str] | None = None) -> int:
                 web_search=not args.no_web,
                 show_thinking=args.show_thinking,
                 agent_mode=args.agent,
+                save_transcripts=not args.no_transcript,
             )
 
             if args.session:
@@ -873,7 +971,9 @@ def main(argv: list[str] | None = None) -> int:
                 history=FileHistory(str(HISTORY_FILE)),
                 completer=SlashCompleter(lambda: state.models),
                 complete_while_typing=True,
-                key_bindings=_make_key_bindings(),
+                key_bindings=_make_key_bindings(state),
+                bottom_toolbar=_make_toolbar(state),
+                style=TOOLBAR_STYLE,
                 multiline=True,
             )
 
