@@ -59,6 +59,8 @@ In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets t
 
 - **Approval:** `edit`, `write` and `bash` run only after a `y` answer on the terminal, or with `--yes`. Without a TTY they are denied, and the denial goes back to the model.
 - **Step cap:** `--max-steps N` (default 12) limits model turns per task; the loop stops before running the tool calls of the last step.
+- **Retries:** if a model request fails with a server skip (such as `CUSTOMER_POLICY_VIOLATION`), HTTP 429/5xx or a network error, the same message is resent after 2s, 5s and 15s before the task gives up. A half-received reply from a failed attempt is thrown away, so a partial tool call never runs.
+- **Loop detection:** a tool call identical to an earlier one is not run again if no `edit`, `write` or `bash` has run since; the model gets a note instead. After 3 steps made only of such repeats, the task stops.
 - **Prompt injection:** with web grounding on, text from web pages reaches the model and could ask it to run a command. Use `--no-web` whenever you use `--yes`.
 - **Transcripts:** every agent task is saved as JSONL in `~/.cache/aipass-cli/transcripts/` (the last 200 are kept, files are readable only by you) with each prompt, reply, tool call, result and timing. The path is printed at the end of the task; `--no-transcript` turns this off.
 - The protocol is tag-based (`<tool_call>` / `<tool_result>` in the message text), and each tool result is capped at 2000 lines / 50KB.

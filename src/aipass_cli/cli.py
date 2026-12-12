@@ -577,6 +577,9 @@ def _make_approver() -> Callable[[ToolCall], bool]:
 def _make_agent_renderer(console: Console, interactive: bool) -> Callable[[StreamEvent], None]:
     def render(ev: StreamEvent) -> None:
         if interactive:
+            if ev.kind == "agent_retry":
+                console.print(Text("↻ " + ev.text, style="yellow"))
+                return
             prefix = "→ " if ev.kind == "agent_tool" else ""
             console.print(Text(prefix + ev.text, style="dim"))
         else:

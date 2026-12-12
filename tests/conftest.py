@@ -102,3 +102,11 @@ def fake_client_factory():
         return FakeClient
 
     return make
+
+
+@pytest.fixture(autouse=True)
+def no_retry_sleep(monkeypatch):
+    """Record agent retry delays instead of sleeping through them."""
+    slept: list[float] = []
+    monkeypatch.setattr("aipass_cli.agent._sleep", slept.append)
+    return slept

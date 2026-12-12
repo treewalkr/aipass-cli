@@ -81,6 +81,8 @@ class EvalResult:
     steps: int = 0
     tool_calls: int = 0
     tool_errors: int = 0
+    duplicates: int = 0
+    retries: int = 0
     stop_reason: str = ""
     elapsed_s: float = 0.0
     error: str | None = None
@@ -199,15 +201,29 @@ def _run_check(task: EvalTask, workdir: Path, answer: str) -> list[str]:
 
 # --- running -----------------------------------------------------------------
 
-def _transcript_stats(path: Path) -> tuple[int, int, int]:
-    """Return (model requests, tool calls, tool errors); works even if the run raised."""
+@dataclass
+class _Stats:
+    steps: int = 0
+    tool_calls: int = 0
+    tool_errors: int = 0
+    duplicates: int = 0
+    retries: int = 0
+
+
+def _transcript_stats(path: Path) -> _Stats:
+    """Count steps, tool calls, errors, duplicates and retries; works even if the run raised."""
     try:
         records = read_transcript(path)
     except (OSError, ValueError):
-        return 0, 0, 0
-    steps = sum(1 for r in records if r.get("type") == "model_request")
+        return _Stats()
     results = [r for r in records if r.get("type") == "tool_result"]
-    return steps, len(results), sum(1 for r in results if r.get("is_error"))
+    return _Stats(
+        steps=sum(1 for r in records if r.get("type") == "model_request"),
+        tool_calls=len(results),
+        tool_errors=sum(1 for r in results if r.get("is_error")),
+        duplicates=sum(1 for r in results if r.get("duplicate")),
+        retries=sum(1 for r in records if r.get("type") == "model_retry"),
+    )
 
 
 def run_task(
@@ -265,8 +281,10 @@ def run_task(
     finally:
         transcript.close()
         result.elapsed_s = round(time.monotonic() - started, 2)
-        steps, result.tool_calls, result.tool_errors = _transcript_stats(transcript_path)
-        result.steps = result.steps or steps
+        stats = _transcript_stats(transcript_path)
+        result.steps = result.steps or stats.steps
+        result.tool_calls, result.tool_errors = stats.tool_calls, stats.tool_errors
+        result.duplicates, result.retries = stats.duplicates, stats.retries
         if session:
             try:
                 client.delete_session(session)
@@ -347,7 +365,7 @@ def summarize(results: list[EvalResult]) -> str:
 
     lines.append(
         f"{'model':<24} {'pass':>9} {'avg steps':>9} {'avg tools':>9} "
-        f"{'tool err':>8} {'time':>8}"
+        f"{'tool err':>8} {'dups':>5} {'retries':>7} {'time':>8}"
     )
     for model in models:
         rs = [r for r in results if r.model == model]
@@ -358,7 +376,8 @@ def summarize(results: list[EvalResult]) -> str:
         lines.append(
             f"{model:<24} {f'{passed}/{len(rs)}':>5} {passed / len(rs):>3.0%} "
             f"{sum(r.steps for r in rs) / len(rs):>9.1f} {calls / len(rs):>9.1f} "
-            f"{err_rate:>8} {sum(r.elapsed_s for r in rs):>7.0f}s"
+            f"{err_rate:>8} {sum(r.duplicates for r in rs):>5} {sum(r.retries for r in rs):>7} "
+            f"{sum(r.elapsed_s for r in rs):>7.0f}s"
         )
 
     lines.append("")

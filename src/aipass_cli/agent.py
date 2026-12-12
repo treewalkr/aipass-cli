@@ -18,6 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+import httpx
+
+from .client import ApiError
 from .models import EffortOption
 from .stream_parser import StreamEvent
 
@@ -60,6 +63,14 @@ _JSON = json.JSONDecoder()
 
 TOOL_NAMES = ("read", "edit", "write", "grep", "glob", "bash")
 NEEDS_APPROVAL = ("edit", "write", "bash")
+# Steps made only of repeated calls (same tool, same args, nothing changed since)
+# before the task is stopped with stop_reason "loop".
+LOOP_STRIKES = 3
+DUPLICATE_NOTE = (
+    "[duplicate call: you already made this exact call and nothing has run since that "
+    "could change its result, so it was not run again. Use the earlier result, or try "
+    "something different.]"
+)
 SKIP_DIRS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
              ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build"}
 MAX_MATCHES = 200
@@ -97,6 +108,8 @@ class AgentConfig:
     web_search: bool = True
     model_id: str = ""
     effort: EffortOption | None = None
+    # Delay before each retry of a failed model request; its length is the retry count.
+    retry_delays: tuple[float, ...] = (2.0, 5.0, 15.0)
 
 
 @dataclass
@@ -104,7 +117,36 @@ class AgentRunResult:
     steps: int
     final_text: str
     tool_calls: list[ToolCall] = field(default_factory=list)
-    stop_reason: str = "done"  # "done" | "max_steps"
+    stop_reason: str = "done"  # "done" | "max_steps" | "loop"
+
+
+_sleep = time.sleep  # patched in tests
+
+
+class _RetryableError(Exception):
+    """A model request failure worth retrying (server skip, 429/5xx, network)."""
+
+
+_QUOTA_RE = re.compile(r"daily (usage )?limit|quota", re.IGNORECASE)
+
+
+def is_quota_exhausted(exc: Exception) -> bool:
+    """A 429 for a used-up daily quota: retrying within the task can never succeed."""
+    return isinstance(exc, ApiError) and exc.status_code == 429 and bool(_QUOTA_RE.search(str(exc)))
+
+
+def _is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, _RetryableError | httpx.TransportError):
+        return True
+    if isinstance(exc, ApiError):
+        if is_quota_exhausted(exc):
+            return False
+        return exc.status_code is None or exc.status_code == 429 or exc.status_code >= 500
+    return False
+
+
+def _call_key(call: ToolCall) -> str:
+    return call.name + " " + json.dumps(call.args, sort_keys=True, ensure_ascii=False)
 
 
 Approver = Callable[[ToolCall], bool]
@@ -539,6 +581,45 @@ def run_agent_turn(
         )
         return result
 
+    # Loop detection: key -> epoch after the call last ran. A call is a duplicate when
+    # its key was last run in the current epoch (no edit/write/bash since).
+    seen: dict[str, int] = {}
+    epoch = 0
+    strikes = 0
+
+    def request_reply(msg: str) -> str:
+        delays = list(config.retry_delays)
+        attempt = 0
+        while True:
+            attempt += 1
+            chunks: list[str] = []
+            try:
+                for ev in client.stream_message(
+                    msg,
+                    session_name=session_name,
+                    model_id=config.model_id,
+                    web_search=config.web_search,
+                    effort=config.effort,
+                ):
+                    if ev.kind == "text":
+                        chunks.append(ev.text)
+                    elif ev.kind == "error":
+                        raise _RetryableError(ev.text)
+                return "".join(chunks)
+            except Exception as exc:
+                if not _is_retryable(exc):
+                    raise
+                error = str(exc) or type(exc).__name__
+                if not delays:
+                    raise AgentError(
+                        f"{error} (gave up after {attempt} attempts)"
+                    ) from exc
+                delay = delays.pop(0)
+                log("model_retry", step=step, attempt=attempt, error=error, delay_s=delay,
+                    partial_text="".join(chunks))
+                emit("agent_retry", f"{error}; retrying in {delay:g}s ({attempt}/{len(config.retry_delays)})")
+                _sleep(delay)
+
     try:
         while True:
             step += 1
@@ -546,19 +627,7 @@ def run_agent_turn(
             log("model_request", step=step, message=message)
 
             started = time.monotonic()
-            chunks: list[str] = []
-            for ev in client.stream_message(
-                message,
-                session_name=session_name,
-                model_id=config.model_id,
-                web_search=config.web_search,
-                effort=config.effort,
-            ):
-                if ev.kind == "text":
-                    chunks.append(ev.text)
-                elif ev.kind == "error":
-                    raise AgentError(ev.text)
-            text = "".join(chunks)
+            text = request_reply(message)
             log("model_reply", step=step, text=text, elapsed_s=round(time.monotonic() - started, 3))
 
             scanned = _scan_tool_calls(text)
@@ -578,24 +647,55 @@ def run_agent_turn(
                 emit("agent_narration", narration)
 
             results: list[ToolResult] = []
+            duplicates = 0
             for call in calls:
                 args_json = json.dumps(call.args, ensure_ascii=False, sort_keys=True)[:200]
-                emit("agent_tool", f"{call.name} {args_json}")
-                log("tool_call", step=step, name=call.name, args=call.args, error=call.error)
-                started = time.monotonic()
-                result = execute_tool(
-                    call, cwd, auto_approve=config.auto_approve, approve=approve
+                key = None if call.error else _call_key(call)
+                duplicate = key is not None and seen.get(key) == epoch
+                emit("agent_tool", f"{call.name} {args_json}" + (" (duplicate)" if duplicate else ""))
+                log(
+                    "tool_call", step=step, name=call.name, args=call.args,
+                    error=call.error, duplicate=duplicate,
                 )
+                started = time.monotonic()
+                if duplicate:
+                    duplicates += 1
+                    result = ToolResult(call.name, DUPLICATE_NOTE)
+                else:
+                    result = execute_tool(
+                        call, cwd, auto_approve=config.auto_approve, approve=approve
+                    )
+                    # Anything that may have changed files makes earlier results stale.
+                    if call.name == "bash" or (
+                        call.name in ("edit", "write") and not result.is_error
+                    ):
+                        epoch += 1
+                    if key is not None:
+                        seen[key] = epoch
                 log(
                     "tool_result",
                     step=step,
                     name=result.name,
                     output=result.output,
                     is_error=result.is_error,
+                    duplicate=duplicate,
                     elapsed_s=round(time.monotonic() - started, 3),
                 )
                 results.append(result)
                 executed.append(call)
+
+            if duplicates == len(calls):
+                strikes += 1
+                if strikes >= LOOP_STRIKES:
+                    final = (
+                        f"{narration}\n\n[agent stopped: repeated the same tool calls "
+                        f"{strikes} times without progress]"
+                    ).strip()
+                    return finish(
+                        AgentRunResult(
+                            steps=step, final_text=final, tool_calls=executed, stop_reason="loop"
+                        )
+                    )
             message = format_tool_results(results)
     except KeyboardInterrupt:
         log("task_end", steps=step, stop_reason="interrupted", tool_calls=len(executed))

@@ -60,7 +60,7 @@ def test_transcript_records_errors_and_max_steps(tmp_path, fake_client_factory):
         run_agent_turn(client, "x", config=AgentConfig(cwd=str(tmp_path)), session_name="s", transcript=t)
     end = read_transcript(t.path)[-1]
     assert end["stop_reason"] == "error"
-    assert end["error"] == "AgentError: boom"
+    assert end["error"] == "AgentError: boom (gave up after 4 attempts)"
 
     (tmp_path / "a.txt").write_text("hi\n")
     client = fake_client_factory([READ_A])()
