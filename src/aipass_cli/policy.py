@@ -1,0 +1,225 @@
+"""Permission policy for agent-mode tools.
+
+Decides, before a tool runs, whether to allow it, ask the user, or refuse:
+
+- secret files (``.env``, ``~/.ssh``, keys, credential files) are refused for every tool;
+- ``edit`` and ``write`` must stay inside the working directory;
+- read-only mode refuses ``edit``, ``write`` and ``bash``;
+- ``bash`` commands on a safe allowlist run without asking, but only as plain commands
+  (no ``;``, pipes, redirects, substitutions or globs) that touch no secret files;
+- destructive ``bash`` commands are flagged when asking and refused under ``--yes``.
+"""
+
+from __future__ import annotations
+
+import re
+import shlex
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .auth import DEFAULT_CACHE_DIR
+
+# --- secret files ----------------------------------------------------------------
+
+_SECRET_DIRS = (".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker")
+_SECRET_HOME_PATHS = (
+    Path(".config") / "gcloud",
+    Path(".pi") / "agent" / "auth.json",
+)
+_SECRET_NAMES = {
+    ".netrc", ".pgpass", ".npmrc", ".pypirc", ".git-credentials",
+    "auth.json", "credentials.json", "credentials", "secrets.json", "secrets.yaml", "secrets.yml",
+}
+_SECRET_NAME_RE = re.compile(
+    r"^(\.env(\..+)?|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*\.(pem|key|p12|pfx|keystore|jks))$",
+    re.IGNORECASE,
+)
+_ENV_EXAMPLES = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORECASE)
+
+
+def secret_reason(path: Path) -> str | None:
+    """Why ``path`` (absolute, resolved) is a secret file, or None."""
+    name = path.name
+    if _ENV_EXAMPLES.match(name):
+        return None
+    if name in _SECRET_NAMES or _SECRET_NAME_RE.match(name):
+        return f"{name} looks like a secret file"
+    if any(part in _SECRET_DIRS for part in path.parts):
+        return "path is inside a credentials directory"
+    home = Path.home()
+    for rel in _SECRET_HOME_PATHS:
+        if path == home / rel or (home / rel) in path.parents:
+            return "path holds cloud or agent credentials"
+    cache = DEFAULT_CACHE_DIR.resolve() if DEFAULT_CACHE_DIR.exists() else DEFAULT_CACHE_DIR
+    if path == cache or cache in path.parents:
+        return "path is aipass-cli's own auth cache and logs"
+    return None
+
+
+def inside(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
+# --- bash classification ---------------------------------------------------------
+
+# Commands that only read. Matched on whole leading words.
+SAFE_COMMANDS: tuple[str, ...] = (
+    "ls", "pwd", "cat", "head", "tail", "wc", "echo", "which", "file", "stat", "du", "tree",
+    "rg", "grep", "date", "uname", "whoami",
+    "git status", "git diff", "git log", "git show", "git rev-parse", "git ls-files", "git blame",
+)
+# Shell syntax that can chain, redirect, substitute or expand into other commands/files.
+_SHELL_META = re.compile(r"[;&|<>`$(){}\n\\*?\[\]]")
+# Options that make an otherwise read-only command write files or run programs.
+_UNSAFE_OPTIONS = ("--output", "--pre", "-exec", "--exec", "--ext-diff", "-o")
+
+_DESTRUCTIVE: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (re.compile(p, re.IGNORECASE), why)
+    for p, why in (
+        (r"\brm\s+(-\S*\s+)*-\S*[rf]", "rm -r/-f deletes files without asking"),
+        (r"\bgit\s+push\b.*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+\S)", "force push rewrites remote history"),
+        (r"\bgit\s+reset\s+.*--hard\b", "git reset --hard discards uncommitted work"),
+        (r"\bgit\s+clean\s+(-\S*\s+)*-\S*f", "git clean -f deletes untracked files"),
+        (r"\bgit\s+(checkout|restore)\s+(.*\s)?(--\s|\.\s*$|--worktree)", "discards uncommitted changes"),
+        (r"\bgit\s+branch\s+.*-D\b", "git branch -D deletes an unmerged branch"),
+        (r"\bgit\s+stash\s+(drop|clear)\b", "deletes stashed work"),
+        (r"\bsudo\b", "runs as root"),
+        (r"\bdd\b.*\bof=", "dd writes raw data"),
+        (r"\bmkfs\b", "formats a filesystem"),
+        (r"\b(chmod|chown)\s+(-\S*\s+)*-\S*R", "recursive permission change"),
+        (r"\b(curl|wget)\b[^|]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", "pipes a download into a shell"),
+        (r">\s*/dev/(sd|disk|nvme)", "writes to a raw disk"),
+        (r"\b(shutdown|reboot|halt)\b", "shuts down the machine"),
+        (r":\(\)\s*\{", "fork bomb"),
+        (r"\bkill(all)?\s+-(9|KILL)\b", "force-kills processes"),
+        (r"\bdrop\s+(table|database|schema)\b", "drops database objects"),
+        (r"\bfind\b.*\s-delete\b", "find -delete removes files"),
+    )
+)
+
+
+def destructive_reason(command: str) -> str | None:
+    for pattern, why in _DESTRUCTIVE:
+        if pattern.search(command):
+            return why
+    return None
+
+
+def _tokens(command: str) -> list[str] | None:
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return None
+
+
+def secret_reference(command: str, cwd: Path) -> str | None:
+    """A secret file mentioned in the command, if any (best effort)."""
+    for token in _tokens(command) or command.split():
+        for piece in re.split(r"[=:]", token):
+            if not piece or piece.startswith("-"):
+                continue
+            candidate = Path(piece).expanduser()
+            if not candidate.is_absolute():
+                candidate = cwd / candidate
+            reason = secret_reason(candidate.resolve())
+            if reason:
+                return f"{piece}: {reason}"
+    return None
+
+
+def _matches_prefix(words: list[str], prefix: str) -> bool:
+    want = prefix.split()
+    return bool(want) and words[: len(want)] == want
+
+
+def allowlisted(command: str, extra: tuple[str, ...] | list[str] = ()) -> str | None:
+    """The allowlist entry that permits ``command`` without asking, or None."""
+    if _SHELL_META.search(command):
+        return None
+    words = _tokens(command)
+    if not words:
+        return None
+    if any(w == opt or w.startswith(opt + "=") or (opt.startswith("--") and w.startswith(opt)) for w in words for opt in _UNSAFE_OPTIONS):
+        return None
+    for prefix in (*SAFE_COMMANDS, *extra):
+        if _matches_prefix(words, prefix):
+            return prefix
+    return None
+
+
+# --- decisions -------------------------------------------------------------------
+
+
+@dataclass
+class Decision:
+    action: str  # "allow" | "ask" | "deny"
+    reason: str = ""
+    warning: str = ""  # shown when asking (destructive / secret reference)
+
+
+@dataclass
+class Policy:
+    cwd: Path
+    auto_approve: bool = False
+    read_only: bool = False
+    bash_allow: tuple[str, ...] = ()
+    # Shared across turns of an interactive session: exact bash commands, or "edit"/"write".
+    session_allow: set[str] = field(default_factory=set)
+
+    def check_path(self, tool: str, path: Path) -> Decision | None:
+        reason = secret_reason(path)
+        if reason:
+            return Decision("deny", f"Refused: {reason} ({path}). Secret files are off limits to the agent.")
+        if tool in ("edit", "write") and not inside(path, self.cwd.resolve()):
+            return Decision(
+                "deny",
+                f"Refused: {tool} outside the working directory ({path}). "
+                f"Only files under {self.cwd.resolve()} may be changed.",
+            )
+        return None
+
+    def decide(self, tool: str, args: dict, path: Path | None = None) -> Decision:
+        if path is not None:
+            refused = self.check_path(tool, path)
+            if refused:
+                return refused
+        if tool in ("read", "grep", "glob"):
+            return Decision("allow")
+        if self.read_only:
+            return Decision("deny", f"Refused: read-only mode is on, so {tool} is not available. Use read, grep and glob.")
+
+        if tool == "bash":
+            command = args.get("command", "") if isinstance(args.get("command"), str) else ""
+            danger = destructive_reason(command)
+            secret = secret_reference(command, self.cwd)
+            warning = "; ".join(w for w in (danger and f"destructive: {danger}", secret and f"touches a secret file: {secret}") if w)
+            if warning:
+                if self.auto_approve:
+                    return Decision(
+                        "deny",
+                        f"Refused under --yes ({warning}). Ask the user to run it themselves, "
+                        "or to rerun without --yes so they can approve it.",
+                    )
+                return Decision("ask", warning=warning)
+            if command in self.session_allow:
+                return Decision("allow", "allowed earlier this session")
+            rule = allowlisted(command, self.bash_allow)
+            if rule:
+                return Decision("allow", f"allowlisted: {rule}")
+            return Decision("allow") if self.auto_approve else Decision("ask")
+
+        # edit / write
+        if tool in self.session_allow:
+            return Decision("allow", f"{tool} allowed for this session")
+        return Decision("allow") if self.auto_approve else Decision("ask")
+
+    def remember(self, tool: str, args: dict) -> None:
+        """Record an "always" answer for the rest of the session."""
+        if tool == "bash" and isinstance(args.get("command"), str):
+            self.session_allow.add(args["command"])
+        elif tool in ("edit", "write"):
+            self.session_allow.add(tool)

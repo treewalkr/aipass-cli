@@ -173,3 +173,107 @@ def test_shift_tab_toggles_agent_mode():
     assert state.agent_mode is False
     bindings[0].handler(event)
     assert state.agent_mode is True
+
+
+# --- permissions (#5) ------------------------------------------------------------
+
+WRITE_B = '<tool_call name="write">{"path": "b.txt", "content": "x"}</tool_call>'
+
+
+def _repl(monkeypatch, workdir, lines):
+    class FakePromptSession:
+        def __init__(self, *a, **kw):
+            self._lines = list(lines)
+
+        def prompt(self, *a, **kw):
+            if not self._lines:
+                raise EOFError
+            return self._lines.pop(0)
+
+    monkeypatch.setattr(cli, "PromptSession", FakePromptSession)
+    monkeypatch.setattr(cli, "HISTORY_FILE", workdir / "history")
+
+
+def test_read_only_flag_refuses_writes(workdir, use_fake):
+    fake = use_fake([WRITE_B, "ok"])
+    assert cli.main(["-p", "write it", "--yes", "--read-only"]) == 0
+    prompts = fake.instances[0].prompts
+    assert "Read-only mode is on" in prompts[0]
+    assert "read-only mode is on, so write is not available" in prompts[1]
+    assert not (workdir / "b.txt").exists()
+
+
+def test_repl_allow_disallow_and_read_only(workdir, use_fake, monkeypatch, capsys, isolated_settings):
+    use_fake(["unused"])
+    _repl(monkeypatch, workdir, [
+        "/allow", "/allow uv  run pytest", "/allow", "/disallow uv run pytest",
+        "/disallow nope", "/read-only", "/read-only",
+    ])
+    assert cli.main([]) == 0
+    out = capsys.readouterr().out
+    assert "built in: ls, pwd, cat" in out
+    assert "saved:    none" in out
+    assert "Saved: commands starting with uv run pytest" in out
+    assert "saved:    uv run pytest" in out
+    assert "Removed uv run pytest." in out
+    assert "No saved rule 'nope'" in out
+    assert "Read-only mode on" in out and "Read-only mode off." in out
+    import json
+    assert json.loads(isolated_settings.read_text())["bash_allow"] == []
+
+
+def test_saved_allow_rule_is_used(workdir, use_fake, isolated_settings):
+    import json
+    isolated_settings.write_text(json.dumps({"bash_allow": ["touch"]}))
+    fake = use_fake(['<tool_call name="bash">{"command": "touch made.txt"}</tool_call>', "ok"])
+    assert cli.main(["-p", "make it"]) == 0  # no --yes and no TTY, yet it runs
+    assert (workdir / "made.txt").exists()
+    assert "[exit 0]" in fake.instances[0].prompts[1]
+
+
+def _tty_answers(monkeypatch, *answers):
+    replies = list(answers)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("builtins.input", lambda *a: replies.pop(0))
+
+
+def test_approver_answers(workdir, monkeypatch, capsys):
+    from aipass_cli.agent import ToolCall
+
+    approve = cli._make_approver()
+    call = ToolCall("bash", {"command": "touch x"})
+    _tty_answers(monkeypatch, "y", "a", "n", "")
+    assert approve(call, "") is True
+    assert approve(call, "") == "always"
+    assert approve(call, "") is False
+    assert approve(call, "") is False
+    err = capsys.readouterr().err
+    assert "bash: touch x" in err
+    assert "a = always allow this exact command this session" in err
+
+
+def test_approver_warning_has_no_always(workdir, monkeypatch, capsys):
+    from aipass_cli.agent import ToolCall
+
+    approve = cli._make_approver()
+    _tty_answers(monkeypatch, "a", "y")
+    call = ToolCall("bash", {"command": "rm -rf build"})
+    assert approve(call, "destructive: rm -r/-f deletes files without asking") is False
+    assert approve(call, "destructive: rm -r/-f deletes files without asking") is True
+    err = capsys.readouterr().err
+    assert "⚠ destructive: rm -r/-f" in err
+    assert "Allow? [y/N] " in err and "always" not in err
+
+
+def test_approver_scope_text_for_edits(workdir, monkeypatch, capsys):
+    from aipass_cli.agent import ToolCall
+
+    _tty_answers(monkeypatch, "a")
+    assert cli._make_approver()(ToolCall("write", {"path": "b.txt", "content": "x"}), "") == "always"
+    assert "always allow every write this session" in capsys.readouterr().err
+
+
+def test_toolbar_shows_read_only():
+    state = cli.ChatState(client=None, console=None, agent_mode=True, read_only=True)
+    text = "".join(t for _, t in cli._toolbar_text(state, 120))
+    assert "agent mode on (read-only)" in text

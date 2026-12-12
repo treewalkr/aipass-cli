@@ -37,6 +37,7 @@ from .models import (
     resolve_effort,
     resolve_model,
 )
+from .policy import SAFE_COMMANDS
 from .settings import SETTINGS_FILE, load_settings, save_settings
 from .stream_parser import StreamEvent
 from .transcript import TRANSCRIPT_DIR, Transcript
@@ -53,6 +54,9 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/delete", "Delete the current session on the server"),
     ("/agent", "Toggle agent mode (read/write/bash tools)"),
     ("/max-steps", "Set the agent step cap (e.g. /max-steps 12)"),
+    ("/read-only", "Toggle read-only agent mode (no edit/write/bash)"),
+    ("/allow", "List command allow rules, or save one (e.g. /allow uv run pytest)"),
+    ("/disallow", "Remove a saved command allow rule"),
     ("/web", "Toggle Google Web Search grounding on/off"),
     ("/thinking", "Toggle full thinking output on/off"),
     ("/auth", "Refresh authentication from Ardia"),
@@ -120,6 +124,11 @@ class ChatState:
     agent_mode: bool = False
     save_transcripts: bool = True
     max_steps: int = 12
+    read_only: bool = False
+    # Saved bash prefixes that run without asking (settings.json "bash_allow").
+    bash_allow: list[str] = field(default_factory=list)
+    # "Always" answers given this session: exact bash commands, or "edit"/"write".
+    session_allow: set[str] = field(default_factory=set)
 
 
 def _extract_thought_headline(thought_text: str) -> str:
@@ -141,6 +150,8 @@ def _render_banner(state: ChatState) -> None:
     web_str = "[green]on[/green]" if state.web_search else "[dim]off[/dim]"
     think_str = "[green]full[/green]" if state.show_thinking else "[dim]compact[/dim]"
     agent_str = "[green]on[/green]" if state.agent_mode else "[dim]off[/dim]"
+    if state.agent_mode and state.read_only:
+        agent_str += " [yellow](read-only)[/yellow]"
     if state.session_name:
         sid = state.session_name.rsplit("/", 1)[-1][-8:]
         sess_str = f"[cyan]…{sid}[/cyan]"
@@ -325,6 +336,40 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             state.console.print("[green]Agent mode on (read/write/bash tools enabled).[/green]")
         else:
             state.console.print("Agent mode off.")
+        return True
+
+    if cmd == "/read-only":
+        state.read_only = not state.read_only
+        if state.read_only:
+            state.console.print("[yellow]Read-only mode on: the agent can read and search, but not edit, write or run commands.[/yellow]")
+        else:
+            state.console.print("Read-only mode off.")
+        return True
+
+    if cmd == "/allow":
+        if arg:
+            rule = " ".join(arg.split())
+            if rule not in state.bash_allow:
+                state.bash_allow.append(rule)
+                save_settings(SETTINGS_FILE, bash_allow=state.bash_allow)
+            state.console.print(f"Saved: commands starting with [bold]{rule}[/bold] run without asking.")
+            state.console.print("[dim]Only plain commands match (no ;, |, >, $() or globs); destructive commands still ask.[/dim]")
+            return True
+        state.console.print("[bold]Run without asking[/bold] (plain commands only):")
+        state.console.print("  built in: " + ", ".join(SAFE_COMMANDS))
+        state.console.print("  saved:    " + (", ".join(state.bash_allow) or "[dim]none (add with /allow <command prefix>)[/dim]"))
+        session = sorted(state.session_allow)
+        state.console.print("  session:  " + (", ".join(session) or "[dim]none[/dim]"))
+        return True
+
+    if cmd == "/disallow":
+        rule = " ".join(arg.split())
+        if rule in state.bash_allow:
+            state.bash_allow.remove(rule)
+            save_settings(SETTINGS_FILE, bash_allow=state.bash_allow)
+            state.console.print(f"Removed {rule}.")
+        else:
+            state.console.print(f"[yellow]No saved rule {rule!r}. /allow lists them.[/yellow]")
         return True
 
     if cmd == "/max-steps":
@@ -542,34 +587,46 @@ def _run_oneshot(
                 pass
 
 
-def _make_approver() -> Callable[[ToolCall], bool]:
-    """Ask on the terminal before running edit/write/bash; deny when there is no TTY."""
+def _describe_call(call: ToolCall) -> str:
+    if call.name == "bash":
+        return f"bash: {call.args.get('command', '')}"
+    if call.name == "edit":
+        old = call.args.get("old_string", "")
+        new = call.args.get("new_string", "")
+        old_n = len(old.splitlines()) if isinstance(old, str) else 0
+        new_n = len(new.splitlines()) if isinstance(new, str) else 0
+        every = " (all occurrences)" if call.args.get("replace_all") is True else ""
+        return f"edit {call.args.get('path', '')} (-{old_n} +{new_n} lines){every}"
+    content = call.args.get("content", "")
+    size = len(content.encode("utf-8")) if isinstance(content, str) else 0
+    return f"write {call.args.get('path', '')} ({size} bytes)"
 
-    def approve(call: ToolCall) -> bool:
+
+def _make_approver() -> Callable[[ToolCall, str], bool | str]:
+    """Ask on the terminal before running edit/write/bash; deny when there is no TTY.
+
+    Answers: y = once, a = always for this session, anything else = deny.
+    """
+
+    def approve(call: ToolCall, warning: str = "") -> bool | str:
         if not sys.stdin.isatty():
             return False
-        if call.name == "bash":
-            summary = f"bash: {call.args.get('command', '')}"
-        elif call.name == "edit":
-            old = call.args.get("old_string", "")
-            new = call.args.get("new_string", "")
-            old_n = len(old.splitlines()) if isinstance(old, str) else 0
-            new_n = len(new.splitlines()) if isinstance(new, str) else 0
-            every = " (all occurrences)" if call.args.get("replace_all") is True else ""
-            summary = f"edit {call.args.get('path', '')} (-{old_n} +{new_n} lines){every}"
+        sys.stderr.write(_describe_call(call) + "\n")
+        if warning:
+            sys.stderr.write(f"\033[31m⚠ {warning}\033[0m\n")
+            sys.stderr.write("Allow? [y/N] ")
         else:
-            content = call.args.get("content", "")
-            size = len(content.encode("utf-8")) if isinstance(content, str) else 0
-            summary = f"write {call.args.get('path', '')} ({size} bytes)"
-        sys.stderr.write(summary + "\n")
-        sys.stderr.write("Allow? [y/N] ")
+            scope = "this exact command" if call.name == "bash" else f"every {call.name}"
+            sys.stderr.write(f"Allow? [y/N/a] (a = always allow {scope} this session) ")
         sys.stderr.flush()
         try:
-            answer = input()
+            answer = input().strip().lower()
         except (EOFError, KeyboardInterrupt):
             sys.stderr.write("\n")
             return False
-        return answer.strip().lower().startswith("y")
+        if answer.startswith("a") and not warning:
+            return "always"
+        return answer.startswith("y")
 
     return approve
 
@@ -613,6 +670,9 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
         web_search=state.web_search,
         model_id=state.current_model.model_id,
         effort=state.effort,
+        read_only=state.read_only,
+        bash_allow=tuple(state.bash_allow),
+        session_allow=state.session_allow,
     )
     start = time.monotonic()
     transcript = _new_transcript(state.save_transcripts)
@@ -709,7 +769,7 @@ TOOLBAR_STYLE = Style.from_dict(
 def _toolbar_text(state: ChatState, width: int) -> FormattedText:
     """Claude Code-style status line: mode on the left, model and effort on the right."""
     if state.agent_mode:
-        mode = [("class:tb.agent", "▸▸ agent mode on")]
+        mode = [("class:tb.agent", "▸▸ agent mode on" + (" (read-only)" if state.read_only else ""))]
     else:
         mode = [("class:tb.plain", "▸▸ plain chat")]
     web_style = "class:tb.on" if state.web_search else "class:tb.dim"
@@ -760,6 +820,11 @@ def _make_key_bindings(state: ChatState | None = None) -> KeyBindings:
             buf.validate_and_handle()
 
     return kb
+
+
+def _saved_bash_allow(saved: dict) -> list[str]:
+    rules = saved.get("bash_allow")
+    return [r for r in rules if isinstance(r, str) and r.strip()] if isinstance(rules, list) else []
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -832,6 +897,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--yes",
         action="store_true",
         help="Agent mode: run write and bash without confirmation.",
+    )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Agent mode: only read, grep and glob; never edit, write or run commands.",
     )
     parser.add_argument(
         "--max-steps",
@@ -929,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
                         web_search=not args.no_web,
                         model_id=selected_model.model_id,
                         effort=selected_effort,
+                        read_only=args.read_only,
+                        bash_allow=tuple(_saved_bash_allow(saved)),
                     )
                     return _run_agent_oneshot(
                         client,
@@ -962,6 +1034,8 @@ def main(argv: list[str] | None = None) -> int:
                 show_thinking=args.show_thinking,
                 agent_mode=args.agent,
                 save_transcripts=not args.no_transcript,
+                read_only=args.read_only,
+                bash_allow=_saved_bash_allow(saved),
             )
 
             if args.session:

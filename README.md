@@ -28,10 +28,16 @@ Agent mode is on by default: Gemini can read, search and edit files and run comm
 ```bash
 uv run ge -p "Find where the config is loaded and summarize it"
 uv run ge --yes --no-web -p "Run the tests and fix the first failure"   # no approval prompts
+uv run ge --read-only -p "Review src/ for bugs"                          # read and search only
 uv run ge --no-agent                                                     # plain chat, no tools
 ```
 
 > Use `--no-web` whenever you use `--yes`, so text from web pages can't trigger commands.
+
+- At an approval prompt, `a` allows that command (or every edit/write) for the rest of the session.
+- Read-only commands such as `ls`, `cat`, `git status` and `git diff` run without asking. Add your own with `/allow uv run pytest`; `/allow` lists them.
+- Secret files (`.env`, `~/.ssh`, keys, credentials) are off limits, and files outside the current directory can't be changed.
+- Destructive commands (`rm -rf`, force push, `git reset --hard`, `sudo`…) always ask, and are refused under `--yes`.
 
 ## Use in pi
 
@@ -56,6 +62,9 @@ Run `scripts/serve.sh restart` after pulling new code. `scripts/install-pi.sh --
 | `/effort [level\|#]` | Set thinking effort: `auto`, `off`, `minimal`, `low`, `medium`, `high` |
 | `/agent` | Toggle agent mode (also Shift+Tab) |
 | `/max-steps <n>` | Set the agent step limit (default 12) |
+| `/read-only` | Toggle read-only agent mode |
+| `/allow [prefix]` | List commands that run without asking, or add one |
+| `/disallow <prefix>` | Remove a saved command |
 | `/web` | Toggle web search |
 | `/thinking` | Show or hide the thinking trace |
 | `/new` | Start a fresh conversation |

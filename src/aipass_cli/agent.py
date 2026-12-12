@@ -22,6 +22,7 @@ import httpx
 
 from .client import ApiError
 from .models import EffortOption
+from .policy import Policy, secret_reason
 from .stream_parser import StreamEvent
 
 if TYPE_CHECKING:
@@ -110,6 +111,11 @@ class AgentConfig:
     effort: EffortOption | None = None
     # Delay before each retry of a failed model request; its length is the retry count.
     retry_delays: tuple[float, ...] = (2.0, 5.0, 15.0)
+    read_only: bool = False
+    # Extra bash command prefixes that run without asking (from settings.json).
+    bash_allow: tuple[str, ...] = ()
+    # "Always" answers, shared across the turns of one interactive session.
+    session_allow: set[str] = field(default_factory=set)
 
 
 @dataclass
@@ -149,7 +155,8 @@ def _call_key(call: ToolCall) -> str:
     return call.name + " " + json.dumps(call.args, sort_keys=True, ensure_ascii=False)
 
 
-Approver = Callable[[ToolCall], bool]
+# Called as approve(call, warning); returns True, False or "always" (allow for the session).
+Approver = Callable[[ToolCall, str], "bool | str"]
 
 
 # --- protocol ----------------------------------------------------------------------
@@ -401,6 +408,8 @@ def _tool_grep(args: dict[str, Any], cwd: Path) -> ToolResult:
     for file in _walk_files(base):
         if name_glob and not fnmatch.fnmatch(file.name, name_glob):
             continue
+        if secret_reason(file.resolve()):
+            continue
         try:
             if file.stat().st_size > MAX_SEARCH_FILE_BYTES:
                 continue
@@ -510,20 +519,37 @@ _TOOLS: dict[str, Callable[[dict[str, Any], Path], ToolResult]] = {
 }
 
 
+def _target_path(call: ToolCall, cwd: Path) -> Path | None:
+    raw = call.args.get("path")
+    if call.name in ("grep", "glob") and raw is None:
+        raw = "."
+    if call.name in ("read", "edit", "write", "grep", "glob") and isinstance(raw, str) and raw.strip():
+        return _resolve_path(raw, cwd)
+    return None
+
+
 def execute_tool(
     call: ToolCall,
     cwd: Path,
     *,
     auto_approve: bool = False,
     approve: Approver | None = None,
+    policy: Policy | None = None,
 ) -> ToolResult:
     if call.error:
         return ToolResult(call.name, call.error, True)
     tool = _TOOLS.get(call.name)
     if tool is None:
         return ToolResult(call.name, f"Unknown tool: {call.name}", True)
-    if call.name in NEEDS_APPROVAL and not auto_approve:
-        if approve is None or not approve(call):
+    policy = policy or Policy(Path(cwd), auto_approve=auto_approve)
+    decision = policy.decide(call.name, call.args, _target_path(call, Path(cwd)))
+    if decision.action == "deny":
+        return ToolResult(call.name, decision.reason, True)
+    if decision.action == "ask":
+        answer = approve(call, decision.warning) if approve is not None else False
+        if answer == "always":
+            policy.remember(call.name, call.args)
+        elif not answer:
             return ToolResult(call.name, f"Denied by user: {call.name} requires approval", True)
     try:
         return tool(call.args, Path(cwd))
@@ -556,6 +582,18 @@ def run_agent_turn(
 
     cwd = Path(config.cwd)
     preamble = AGENT_PREAMBLE.replace("{cwd}", str(cwd.resolve()))
+    if config.read_only:
+        preamble += (
+            "\n\nRead-only mode is on: only read, grep and glob will run. edit, write and bash "
+            "are refused, so do not call them; describe the changes instead."
+        )
+    policy = Policy(
+        cwd,
+        auto_approve=config.auto_approve,
+        read_only=config.read_only,
+        bash_allow=tuple(config.bash_allow),
+        session_allow=config.session_allow,
+    )
     message = f"{preamble}\n\nTask: {prompt}"
     executed: list[ToolCall] = []
     step = 0
@@ -663,7 +701,7 @@ def run_agent_turn(
                     result = ToolResult(call.name, DUPLICATE_NOTE)
                 else:
                     result = execute_tool(
-                        call, cwd, auto_approve=config.auto_approve, approve=approve
+                        call, cwd, auto_approve=config.auto_approve, approve=approve, policy=policy
                     )
                     # Anything that may have changed files makes earlier results stale.
                     if call.name == "bash" or (

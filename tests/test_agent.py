@@ -141,7 +141,7 @@ def test_execute_tool_bash(tmp_path):
     assert "kept the last 2000 of 3003 lines" in long.output
 
     denied = execute_tool(
-        ToolCall("bash", {"command": "ls"}), tmp_path, approve=lambda call: False
+        ToolCall("bash", {"command": "touch x"}), tmp_path, approve=lambda call, warning: False
     )
     assert denied.output == "Denied by user: bash requires approval"
 
@@ -226,13 +226,13 @@ def test_run_agent_turn_emits_events(a_txt, fake_client_factory):
 
 
 def test_run_agent_turn_feeds_denial_back(tmp_path, fake_client_factory):
-    client = fake_client_factory(['<tool_call name="bash">{"command": "ls"}</tool_call>', "ok"])()
+    client = fake_client_factory(['<tool_call name="bash">{"command": "touch x"}</tool_call>', "ok"])()
     run_agent_turn(
         client,
         "x",
         config=AgentConfig(cwd=str(tmp_path)),
         session_name="s",
-        approve=lambda call: False,
+        approve=lambda call, warning: False,
     )
     assert client.prompts[1] == (
         '<tool_result name="bash" is_error="true">'

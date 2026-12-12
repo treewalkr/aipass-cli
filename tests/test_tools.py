@@ -183,4 +183,4 @@ def test_read_only_tools_need_no_approval(tmp_path):
         ToolCall("glob", {"pattern": "*.md"}),
         ToolCall("read", {"path": "README.md"}),
     ):
-        assert not execute_tool(call, tmp_path, approve=lambda c: False).is_error
+        assert not execute_tool(call, tmp_path, approve=lambda c, w: False).is_error
