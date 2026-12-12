@@ -35,6 +35,7 @@ from .models import (
     resolve_effort,
     resolve_model,
 )
+from .settings import SETTINGS_FILE, load_settings, save_settings
 from .stream_parser import StreamEvent
 
 HISTORY_FILE = DEFAULT_CACHE_DIR / "history"
@@ -290,6 +291,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             _print_models(state)
             return True
         state.current_model = matched
+        save_settings(SETTINGS_FILE, model=matched.model_id)
         state.console.print(
             f"[green]Model switched to[/green] [bold]{matched.display_name}[/bold] "
             f"[dim]({matched.slug})[/dim]"
@@ -306,6 +308,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             _print_efforts(state)
             return True
         state.effort = matched
+        save_settings(SETTINGS_FILE, effort=matched.slug)
         state.console.print(
             f"[green]Thinking effort set to[/green] [bold]{matched.display_name}[/bold] "
             f"[dim]({matched.description})[/dim]"
@@ -727,8 +730,10 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--agent",
-        action="store_true",
-        help="Agent mode: let Gemini use local read/write/bash tools.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Agent mode: let Gemini use local read/write/bash tools (default on; "
+        "--no-agent for plain chat).",
     )
     parser.add_argument(
         "--yes",
@@ -762,7 +767,10 @@ def main(argv: list[str] | None = None) -> int:
                 client.auth.get_state()
 
             models = client.list_models()
-            selected_model = models[0]
+            saved = load_settings(SETTINGS_FILE)
+            selected_model = next(
+                (m for m in models if m.model_id == saved.get("model")), models[0]
+            )
             if args.model:
                 resolved = resolve_model(args.model, models)
                 if not resolved:
@@ -773,7 +781,10 @@ def main(argv: list[str] | None = None) -> int:
                     return 2
                 selected_model = resolved
 
-            selected_effort = EFFORT_LEVELS[0]
+            selected_effort = next(
+                (opt for opt in EFFORT_LEVELS if opt.slug == saved.get("effort")),
+                EFFORT_LEVELS[0],
+            )
             if args.effort:
                 resolved_effort = resolve_effort(args.effort)
                 if not resolved_effort:
@@ -849,6 +860,7 @@ def main(argv: list[str] | None = None) -> int:
                 effort=selected_effort,
                 web_search=not args.no_web,
                 show_thinking=args.show_thinking,
+                agent_mode=args.agent,
             )
 
             if args.session:

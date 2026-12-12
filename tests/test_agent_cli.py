@@ -32,7 +32,7 @@ def use_fake(monkeypatch, fake_client_factory):
 
 def test_main_agent_oneshot_runs_tool_loop(workdir, use_fake, capsys):
     fake = use_fake([READ_A, "The file says hi"])
-    argv = ["--agent", "-p", "what is in a.txt?", "--yes", "--max-steps", "5", "-e", "low"]
+    argv = ["-p", "what is in a.txt?", "--yes", "--max-steps", "5", "-e", "low"]
     assert cli.main(argv) == 0
     out = capsys.readouterr()
     assert "The file says hi" in out.out
@@ -50,32 +50,32 @@ def test_main_agent_oneshot_denies_without_yes(workdir, use_fake):
     fake = use_fake(
         ['<tool_call name="write">{"path": "out.txt", "content": "x"}</tool_call>', "ok"]
     )
-    assert cli.main(["--agent", "-p", "write it", "--max-steps", "5"]) == 0
+    assert cli.main(["-p", "write it", "--max-steps", "5"]) == 0
     assert "Denied by user: write requires approval" in fake.instances[0].prompts[1]
     assert not (workdir / "out.txt").exists()
 
 
-def test_main_plain_oneshot_unchanged(workdir, use_fake):
+def test_main_plain_oneshot_with_no_agent(workdir, use_fake):
     fake = use_fake(["hello"])
-    assert cli.main(["-p", "hi"]) == 0
+    assert cli.main(["--no-agent", "-p", "hi"]) == 0
     inst = fake.instances[0]
     assert inst.prompts == ["hi"]
     assert inst.calls[0]["web_search"] is True
     assert inst.calls[0]["effort"] == EFFORT_LEVELS[0]
 
-    assert cli.main(["-p", "hi", "--no-web"]) == 0
+    assert cli.main(["--no-agent", "-p", "hi", "--no-web"]) == 0
     assert fake.instances[1].calls[0]["web_search"] is False
 
 
 def test_main_repl_agent_commands(workdir, use_fake, monkeypatch, capsys):
     fake = use_fake([READ_A, "The file says hi"])
     lines = [
-        "/agent",
         "/max-steps x",
         "/max-steps 3",
         "/web",
         "/effort high",
         "what is in a.txt?",
+        "/agent",
         "/agent",
     ]
 
@@ -93,6 +93,7 @@ def test_main_repl_agent_commands(workdir, use_fake, monkeypatch, capsys):
 
     assert cli.main([]) == 0
     out = capsys.readouterr().out
+    assert "Agent: on" in out
     for needle in (
         "Agent mode on",
         "Usage: /max-steps <n>",
@@ -109,8 +110,27 @@ def test_main_repl_agent_commands(workdir, use_fake, monkeypatch, capsys):
         assert call["effort"] == EFFORT_LEVELS[5]
 
 
+def test_main_repl_no_agent_starts_in_plain_chat(workdir, use_fake, monkeypatch, capsys):
+    fake = use_fake(["hello"])
+
+    class FakePromptSession:
+        def __init__(self, *a, **kw):
+            self._lines = ["hi"]
+
+        def prompt(self, *a, **kw):
+            if not self._lines:
+                raise EOFError
+            return self._lines.pop(0)
+
+    monkeypatch.setattr(cli, "PromptSession", FakePromptSession)
+    monkeypatch.setattr(cli, "HISTORY_FILE", workdir / "history")
+    assert cli.main(["--no-agent"]) == 0
+    assert "Agent: off" in capsys.readouterr().out
+    assert fake.instances[0].prompts == ["hi"]
+
+
 def test_main_rejects_non_positive_max_steps(workdir, use_fake, capsys):
     fake = use_fake(["unused"])
-    assert cli.main(["--agent", "-p", "x", "--max-steps", "0"]) == 2
+    assert cli.main(["-p", "x", "--max-steps", "0"]) == 2
     assert "--max-steps must be >= 1" in capsys.readouterr().out
     assert fake.instances == []

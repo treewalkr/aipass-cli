@@ -33,14 +33,17 @@ ge
 
 ## Agent mode
 
-Agent mode lets Gemini use three local tools in your working directory, so it can read code, edit files and run commands to finish a task.
+Agent mode is **on by default**: Gemini can use three local tools in your working directory, so it can read code, edit files and run commands to finish a task. Use `--no-agent` (or `/agent` in the chat) for plain chat, where your text is sent as typed and the model has no tools.
 
 ```bash
 # One-shot task; write/bash ask for confirmation on a TTY
-uv run ge --agent -p "Read README.md and summarize it in one sentence"
+uv run ge -p "Read README.md and summarize it in one sentence"
+
+# Plain chat, no tools
+uv run ge --no-agent -p "Explain Python asyncio in 3 bullets"
 
 # Allow write/bash without asking (pair with --no-web, see below)
-uv run ge --agent --yes --no-web -p "Run the tests and fix the first failure"
+uv run ge --yes --no-web -p "Run the tests and fix the first failure"
 ```
 
 In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets the step cap.
@@ -73,3 +76,5 @@ In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets t
 | `/auth` | Force-refresh credentials from Ardia |
 | `/clear` | Clear the terminal |
 | `/exit` | Quit (`Ctrl+D` also exits; `Alt+Enter` inserts a newline) |
+
+The model and effort you pick with `/model` and `/effort` are saved to `~/.cache/aipass-cli/settings.json` and used as the defaults next time. `-m` / `-e` override them for a single run without changing the saved values.

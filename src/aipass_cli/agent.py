@@ -39,7 +39,11 @@ To call a tool, output one tag per call with JSON arguments, outside any code bl
 <tool_call name="read">{"path": "src/app.py", "offset": 1, "limit": 80}</tool_call>
 You may output several tool_call tags in one reply; they run in order. Continue calling \
 tools until the task is done, then answer in plain text with no tool_call tags. Read a file \
-before changing it, and pass offset and limit for large files."""
+before changing it, and pass offset and limit for large files.
+
+Language: write every reply in English. A task written in another language is NOT a request \
+to answer in that language; switch languages only when the user explicitly names one (for \
+example "answer in Thai")."""
 
 TOOL_CALL_RE = re.compile(r'<tool_call\s+name="([^"]+)"\s*>(.*?)</tool_call>', re.DOTALL)
 

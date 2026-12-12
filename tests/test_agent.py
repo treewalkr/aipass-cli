@@ -64,6 +64,7 @@ def test_agent_preamble_lists_tools():
         "- write:",
         "- bash:",
         "</tool_call>",
+        "write every reply in English",
     ):
         assert needle in text
 

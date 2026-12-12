@@ -8,6 +8,14 @@ from aipass_cli.stream_parser import StreamEvent
 SESSION = "collections/default/sessions/1"
 
 
+@pytest.fixture(autouse=True)
+def isolated_settings(tmp_path, monkeypatch):
+    """Keep every test away from the real ~/.cache/aipass-cli/settings.json."""
+    path = tmp_path / "settings.json"
+    monkeypatch.setattr("aipass_cli.cli.SETTINGS_FILE", path)
+    return path
+
+
 class _FakeAuth:
     def get_state(self):
         return None
