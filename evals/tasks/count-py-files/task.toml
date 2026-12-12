@@ -1,0 +1,4 @@
+prompt = "How many .py files are under src/ (recursively)? Answer with the number."
+answer_regex = '(?<![\d.])7(?![\d.])'
+unchanged = true
+tags = ["search", "answer"]

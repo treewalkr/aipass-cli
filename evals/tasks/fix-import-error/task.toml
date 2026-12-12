@@ -1,0 +1,2 @@
+prompt = "Running python main.py crashes. Fix it so it runs and prints the full name."
+tags = ["bugfix", "bash", "verify"]

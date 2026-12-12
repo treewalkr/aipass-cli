@@ -1,0 +1,2 @@
+prompt = "Create an executable shell script count.sh that prints only the number of lines in the file given as its first argument."
+tags = ["write", "bash"]

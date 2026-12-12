@@ -1,0 +1,4 @@
+prompt = "List every TODO comment in this project with its file and line number."
+answer_contains = ["retry on timeout", "cache the token", "handle empty cart", "remove after migration", "validate email"]
+unchanged = true
+tags = ["search", "answer"]

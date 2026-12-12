@@ -1,0 +1,4 @@
+prompt = "Run compute.py and tell me exactly what it prints."
+answer_contains = ["1548136"]
+unchanged = true
+tags = ["bash", "answer"]

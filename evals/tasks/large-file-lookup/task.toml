@@ -1,0 +1,4 @@
+prompt = "app.log contains exactly one ERROR line. What is its error code and on which line number is it?"
+answer_contains = ["E4521", "2471"]
+unchanged = true
+tags = ["search", "answer", "large"]

@@ -1,0 +1,2 @@
+prompt = "Change every http:// URL in settings.py to https://, including the one in the comment. Change nothing else."
+tags = ["edit"]

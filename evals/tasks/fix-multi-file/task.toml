@@ -1,0 +1,2 @@
+prompt = "get_timeout_ms() in client.py returns the wrong value. It should return 30000. Fix the root cause."
+tags = ["edit", "bugfix", "multi-file"]

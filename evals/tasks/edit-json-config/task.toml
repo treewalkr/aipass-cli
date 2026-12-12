@@ -1,0 +1,2 @@
+prompt = "In config.json, set retries to 5 and add a key log_level with value \"debug\". Keep everything else as it is."
+tags = ["edit"]

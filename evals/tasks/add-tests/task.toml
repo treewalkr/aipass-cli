@@ -1,0 +1,2 @@
+prompt = "Write test_math_utils.py with at least three test functions (named test_*) for clamp() using plain asserts. Run them to make sure they pass."
+tags = ["write", "verify"]

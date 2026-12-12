@@ -13,6 +13,7 @@ dependencies = [
 [project.scripts]
 ge = "aipass_cli.cli:main"
 gemini-enterprise = "aipass_cli.cli:main"
+ge-eval = "aipass_cli.evals:main"
 
 [dependency-groups]
 dev = [

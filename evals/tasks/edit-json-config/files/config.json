@@ -1,0 +1,9 @@
+{
+  "service": "billing",
+  "retries": 3,
+  "endpoints": {
+    "primary": "https://a.example.com",
+    "fallback": "https://b.example.com"
+  },
+  "features": ["invoices", "refunds"]
+}

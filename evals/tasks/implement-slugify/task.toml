@@ -1,0 +1,2 @@
+prompt = "Implement slugify() in text_utils.py according to its docstring."
+tags = ["edit", "implement"]

@@ -1,0 +1,4 @@
+[project]
+name = "inventory"
+version = "2.4.1"
+requires-python = ">=3.10"

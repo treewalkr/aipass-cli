@@ -1,0 +1,2 @@
+prompt = "Create a Python file hello.py that prints exactly: Hello, eval!"
+tags = ["write"]

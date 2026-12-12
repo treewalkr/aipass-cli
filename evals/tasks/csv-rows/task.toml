@@ -1,0 +1,4 @@
+prompt = "How many data rows (excluding the header) are in data.csv?"
+answer_regex = '(?<![\d.])137(?![\d.])'
+unchanged = true
+tags = ["read", "answer"]

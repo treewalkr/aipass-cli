@@ -1,0 +1,2 @@
+prompt = "Delete the unused function legacy_parse from parser.py. Do not change anything else."
+tags = ["edit", "refactor"]

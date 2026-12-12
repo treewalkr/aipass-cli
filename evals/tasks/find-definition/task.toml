@@ -1,0 +1,4 @@
+prompt = "Which file defines the function normalize_phone? Give the path relative to the working directory."
+answer_contains = ["src/utils/text.py"]
+unchanged = true
+tags = ["search", "answer"]

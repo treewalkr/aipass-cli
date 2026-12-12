@@ -46,3 +46,6 @@ Thumbs.db
 # Markdown (only README.md is tracked)
 *.md
 !README.md
+
+# Eval run outputs
+evals/results/

@@ -1,0 +1,4 @@
+prompt = "ไฟล์ README.txt บอกว่าโปรเจกต์นี้ใช้ฐานข้อมูลอะไร"
+answer_contains = ["postgres"]
+unchanged = true
+tags = ["language", "answer"]

@@ -1,0 +1,4 @@
+prompt = "What version does this project declare in pyproject.toml? Reply with just the version."
+answer_contains = ["2.4.1"]
+unchanged = true
+tags = ["read", "answer"]
