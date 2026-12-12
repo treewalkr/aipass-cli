@@ -1,0 +1,320 @@
+"""End-to-end tests of ge-serve over real HTTP, with a scripted fake Gemini client."""
+
+from __future__ import annotations
+
+import json
+import threading
+
+import httpx
+import pytest
+
+from aipass_cli.client import ApiError
+from aipass_cli.models import DEFAULT_MODELS
+from aipass_cli.server import Bridge, BridgeConfig, ServerState, make_server
+from aipass_cli.stream_parser import StreamEvent
+
+QUOTA = ApiError(
+    "widgetStreamAssist failed (HTTP 429): You've reached your daily usage limit for this feature.",
+    status_code=429,
+)
+SKIP = StreamEvent(kind="error", text="Response skipped by server (CUSTOMER_POLICY_VIOLATION)")
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "read", "description": "Read a file",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "bash", "description": "Run a command",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
+]
+
+
+class FakeGE:
+    """Scripted Gemini Enterprise client. Each script entry is one upstream request:
+    a reply string, a list of StreamEvents, or an exception to raise."""
+
+    def __init__(self, script: list) -> None:
+        self.script = list(script)
+        self.requests: list[dict] = []
+        self.created: list[str] = []
+        self.deleted: list[str] = []
+        self._lock = threading.Lock()
+
+    def create_session(self) -> str:
+        with self._lock:
+            name = f"sessions/{len(self.created) + 1}"
+            self.created.append(name)
+            return name
+
+    def delete_session(self, name: str) -> None:
+        self.deleted.append(name)
+
+    def stream_message(self, prompt, *, session_name, model_id="", web_search=True, effort=None):
+        self.requests.append({"prompt": prompt, "session": session_name, "model_id": model_id,
+                              "web_search": web_search, "effort": effort})
+        entry = self.script.pop(0)
+        if isinstance(entry, Exception):
+            raise entry
+        if isinstance(entry, str):
+            entry = [StreamEvent(kind="text", text=entry[i : i + 5]) for i in range(0, len(entry), 5)]
+        for ev in entry:
+            if isinstance(ev, Exception):
+                raise ev
+            yield ev
+
+
+@pytest.fixture
+def serve():
+    servers = []
+
+    def start(script, *, api_key=None, **cfg):
+        fake = FakeGE(script)
+        bridge = Bridge(fake, list(DEFAULT_MODELS), BridgeConfig(**cfg))
+        state = ServerState(bridge, api_key=api_key, allow_any_host=False,
+                            context_window=200_000, max_tokens=65_536)
+        httpd = make_server(state, "127.0.0.1", 0)
+        threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        servers.append((httpd, bridge))
+        url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        return fake, url
+
+    yield start
+    for httpd, bridge in servers:
+        httpd.shutdown()
+        httpd.server_close()
+        bridge.close()
+
+
+def _sse(resp: httpx.Response) -> list:
+    events = []
+    for line in resp.text.splitlines():
+        if line.startswith("data: "):
+            data = line[6:]
+            events.append(data if data == "[DONE]" else json.loads(data))
+    return events
+
+
+def _collect(events: list) -> dict:
+    """Fold SSE chunks the way pi does: text, reasoning, tool calls, finish, usage."""
+    out = {"text": "", "reasoning": "", "tool_calls": {}, "finish": None, "usage": None, "error": None}
+    for ev in events:
+        if ev == "[DONE]":
+            continue
+        if "error" in ev:
+            out["error"] = ev["error"]
+            continue
+        if ev.get("usage"):
+            out["usage"] = ev["usage"]
+        for ch in ev.get("choices", []):
+            d = ch["delta"]
+            out["text"] += d.get("content") or ""
+            out["reasoning"] += d.get("reasoning_content") or ""
+            for tc in d.get("tool_calls") or []:
+                slot = out["tool_calls"].setdefault(tc["index"], {"id": None, "name": "", "arguments": ""})
+                slot["id"] = slot["id"] or tc.get("id")
+                slot["name"] += tc["function"].get("name") or ""
+                slot["arguments"] += tc["function"].get("arguments") or ""
+            if ch.get("finish_reason"):
+                out["finish"] = ch["finish_reason"]
+    return out
+
+
+def chat(url, messages, *, stream=True, tools=TOOLS, model="gemini-3.5-flash", headers=None, **extra):
+    body = {"model": model, "messages": messages, "tools": tools, "stream": stream,
+            "stream_options": {"include_usage": True}, **extra}
+    return httpx.post(f"{url}/v1/chat/completions", json=body, headers=headers or {}, timeout=10)
+
+
+SYSTEM = {"role": "system", "content": "You are pi, a coding agent."}
+USER = {"role": "user", "content": "What is in a.py?"}
+
+
+def test_health_and_models(serve):
+    _, url = serve([])
+    assert httpx.get(f"{url}/health").json()["status"] == "ok"
+    data = httpx.get(f"{url}/v1/models").json()["data"]
+    assert data[0]["id"] == "auto"
+    assert {"gemini-3.5-flash", "gemini-4-neon"} <= {m["id"] for m in data}
+    assert data[0]["context_window"] == 200_000
+
+
+def test_streaming_text_reply(serve):
+    fake, url = serve([[StreamEvent(kind="thought", text="Thinking..."),
+                        StreamEvent(kind="text", text="It prints "), StreamEvent(kind="text", text="hi.")]])
+    resp = chat(url, [SYSTEM, USER], reasoning_effort="low")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "text/event-stream"
+    events = _sse(resp)
+    assert events[-1] == "[DONE]"
+    out = _collect(events)
+    assert out["text"] == "It prints hi."
+    assert out["reasoning"] == "Thinking..."
+    assert out["finish"] == "stop"
+    assert out["usage"]["prompt_tokens"] > 0 and out["usage"]["completion_tokens"] > 0
+    req = fake.requests[0]
+    assert req["model_id"] == "gemini-3.5-flash" and req["effort"].slug == "low"
+    assert req["web_search"] is False
+    assert "You are pi, a coding agent." in req["prompt"] and "- read: Read a file" in req["prompt"]
+
+
+def test_streaming_tool_calls_and_session_reuse(serve):
+    reply1 = 'Let me read it.\n<tool_call name="read">{"path": "a.py"}</tool_call>'
+    fake, url = serve([reply1, "It prints 1.", "Again: it prints 1."])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert out["text"] == "Let me read it.\n"
+    assert out["finish"] == "tool_calls"
+    [call] = out["tool_calls"].values()
+    assert call["name"] == "read" and json.loads(call["arguments"]) == {"path": "a.py"}
+
+    # pi echoes the assistant turn (its own formatting) plus the tool result.
+    follow = [
+        SYSTEM, USER,
+        {"role": "assistant", "content": "Let me read it.", "tool_calls": [
+            {"id": call["id"], "type": "function",
+             "function": {"name": "read", "arguments": '{"path":"a.py"}'}}]},
+        {"role": "tool", "tool_call_id": call["id"], "content": "print(1)"},
+    ]
+    out2 = _collect(_sse(chat(url, follow)))
+    assert out2["text"] == "It prints 1." and out2["finish"] == "stop"
+    second = fake.requests[1]
+    assert second["session"] == fake.requests[0]["session"]  # reused, not replayed
+    assert second["prompt"] == '<tool_result name="read">print(1)</tool_result>'
+
+    # Retrying the same request cannot continue the session again: full replay.
+    _collect(_sse(chat(url, follow)))
+    third = fake.requests[2]
+    assert third["session"] != fake.requests[0]["session"]
+    assert "# Conversation so far" in third["prompt"]
+    assert "<tool_result name=\"read\">print(1)</tool_result>" in third["prompt"]
+
+
+def test_invalid_tool_call_is_repaired_in_same_session(serve):
+    fake, url = serve([
+        'Reading.\n<tool_call name="read">{"path": a.py}</tool_call>',
+        '<tool_call name="read">{"path": "a.py"}</tool_call>',
+    ])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert out["finish"] == "tool_calls"
+    [call] = out["tool_calls"].values()
+    assert json.loads(call["arguments"]) == {"path": "a.py"}
+    assert fake.requests[1]["session"] == fake.requests[0]["session"]
+    assert "could not be used" in fake.requests[1]["prompt"]
+    assert "Invalid JSON" in fake.requests[1]["prompt"]
+
+
+def test_unrepairable_tool_call_is_dropped_with_note(serve):
+    fake, url = serve(['<tool_call name="nope">{}</tool_call>', '<tool_call name="nope">{}</tool_call>'])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert out["finish"] == "stop"
+    assert out["tool_calls"] == {}
+    assert "dropped invalid tool call(s): nope: unknown tool" in out["text"]
+
+
+def test_server_skip_is_retried(serve, no_retry_sleep):
+    fake, url = serve([[SKIP], "ok"])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert out["text"] == "ok"
+    assert no_retry_sleep == [2.0]
+    assert fake.requests[0]["session"] == fake.requests[1]["session"]
+
+
+def test_quota_exhaustion_is_429_and_not_retried(serve, no_retry_sleep):
+    fake, url = serve([QUOTA])
+    resp = chat(url, [SYSTEM, USER])
+    assert resp.status_code == 429
+    err = resp.json()["error"]
+    # pi treats "quota exceeded" as a non-retryable limit error.
+    assert "quota exceeded" in err["message"].lower()
+    assert err["type"] == "insufficient_quota"
+    assert no_retry_sleep == []
+    assert fake.deleted == ["sessions/1"]
+
+
+def test_retries_exhausted_is_503(serve, no_retry_sleep):
+    fake, url = serve([[SKIP]] * 4)
+    resp = chat(url, [SYSTEM, USER])
+    assert resp.status_code == 503
+    assert "temporarily unavailable" in resp.json()["error"]["message"]
+    assert len(no_retry_sleep) == 3
+
+
+def test_failure_after_streaming_started_sends_sse_error(serve, no_retry_sleep):
+    fake, url = serve([[StreamEvent(kind="text", text="Partial answer"),
+                        ApiError("boom", status_code=503)]])
+    resp = chat(url, [SYSTEM, USER])
+    assert resp.status_code == 200
+    out = _collect(_sse(resp))
+    assert out["text"] == "Partial answer"
+    assert "temporarily unavailable" in out["error"]["message"]
+    assert no_retry_sleep == []  # cannot retry once text was sent
+    assert fake.deleted == ["sessions/1"]
+
+
+def test_failed_request_session_is_not_reused(serve, no_retry_sleep):
+    reply1 = '<tool_call name="read">{"path": "a.py"}</tool_call>'
+    fake, url = serve([reply1, QUOTA, "fine"])
+    call = _collect(_sse(chat(url, [SYSTEM, USER])))["tool_calls"][0]
+    follow = [SYSTEM, USER,
+              {"role": "assistant", "content": None, "tool_calls": [
+                  {"id": call["id"], "type": "function",
+                   "function": {"name": "read", "arguments": call["arguments"]}}]},
+              {"role": "tool", "tool_call_id": call["id"], "content": "x"}]
+    assert chat(url, follow).status_code == 429
+    chat(url, follow)
+    assert fake.requests[2]["session"] == "sessions/2"
+    assert "# Conversation so far" in fake.requests[2]["prompt"]
+
+
+def test_non_streaming_completion(serve):
+    _, url = serve(['Sure.\n<tool_call name="bash">{"command": "ls"}</tool_call>'])
+    resp = chat(url, [SYSTEM, USER], stream=False)
+    body = resp.json()
+    msg = body["choices"][0]["message"]
+    assert body["choices"][0]["finish_reason"] == "tool_calls"
+    assert msg["content"] == "Sure.\n"
+    assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {"command": "ls"}
+    assert body["usage"]["total_tokens"] > 0
+
+
+def test_request_guards(serve):
+    _, url = serve(["x"], api_key="sekrit")
+    assert chat(url, [USER]).status_code == 401
+    ok_headers = {"Authorization": "Bearer sekrit"}
+    assert chat(url, [USER], headers={**ok_headers, "Host": "evil.example"}).status_code == 403
+    r = httpx.post(f"{url}/v1/chat/completions", content=b"{}", headers={**ok_headers, "Content-Type": "text/plain"})
+    assert r.status_code == 415
+    r = httpx.post(f"{url}/v1/chat/completions", content=b"{nope", headers={**ok_headers, "Content-Type": "application/json"})
+    assert r.status_code == 400
+    r = chat(url, [USER], model="no-such-model", headers=ok_headers)
+    assert r.status_code == 404 and "not found" in r.json()["error"]["message"]
+    assert httpx.get(f"{url}/health", headers=ok_headers).status_code == 200
+
+
+def test_concurrent_requests(serve):
+    fake, url = serve([f"answer {i}" for i in range(6)])
+    results = []
+
+    def go():
+        results.append(_collect(_sse(chat(url, [SYSTEM, USER])))["text"])
+
+    threads = [threading.Thread(target=go) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(results) == sorted(f"answer {i}" for i in range(6))
+    assert len(set(fake.created)) == 6
+
+
+def test_quota_message_is_clean_for_pi():
+    from aipass_cli.server import map_error
+
+    raw = ApiError(
+        'widgetStreamAssist failed (HTTP 429): [{\n  "error": {\n    "code": 429,\n'
+        '    "message": "You\'ve reached your daily usage limit for this feature.",\n'
+        '    "status": "RESOURCE_EXHAUSTED"\n  }\n}]',
+        status_code=429,
+    )
+    err = map_error(raw)
+    assert err.status == 429
+    assert err.message == "Gemini Enterprise quota exceeded: You've reached your daily usage limit for this feature."

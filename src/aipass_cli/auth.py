@@ -8,6 +8,8 @@ API calls.
 
 from __future__ import annotations
 
+import threading
+
 import base64
 import hashlib
 import hmac
@@ -317,3 +319,19 @@ class AuthManager:
         self._state = state
         self.save_cached(state)
         return state
+
+
+class LockedAuth:
+    """Serialize auth access so concurrent requests never refresh at the same time."""
+
+    def __init__(self, inner: AuthManager) -> None:
+        self._inner = inner
+        self._lock = threading.RLock()
+
+    def get_state(self, force_refresh: bool = False) -> AuthState:
+        with self._lock:
+            return self._inner.get_state(force_refresh=force_refresh)
+
+    def refresh(self) -> AuthState:
+        with self._lock:
+            return self._inner.refresh()

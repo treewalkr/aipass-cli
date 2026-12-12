@@ -65,6 +65,29 @@ In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets t
 - **Transcripts:** every agent task is saved as JSONL in `~/.cache/aipass-cli/transcripts/` (the last 200 are kept, files are readable only by you) with each prompt, reply, tool call, result and timing. The path is printed at the end of the task; `--no-transcript` turns this off.
 - The protocol is tag-based (`<tool_call>` / `<tool_result>` in the message text), and each tool result is capped at 2000 lines / 50KB.
 
+## Use from pi (OpenAI-compatible server)
+
+`ge-serve` exposes Gemini Enterprise as an OpenAI Chat Completions endpoint on localhost, and `integrations/pi/aipass.ts` registers it in the [pi](https://pi.dev) coding agent as the `aipass` provider.
+
+```bash
+pi -e ./integrations/pi/aipass.ts --model aipass/gemini-3.5-flash    # try it once
+ln -s "$PWD/integrations/pi/aipass.ts" ~/.pi/agent/extensions/aipass.ts   # load it in every pi session
+```
+
+The extension starts `ge-serve` on demand (detached; it exits after 30 idle minutes) and checks it is healthy before every `aipass` request. `/aipass` shows its status. Settings: `AIPASS_URL` (default `http://127.0.0.1:8787`), `AIPASS_SERVE_KEY` (bearer token), `AIPASS_SERVE_CMD` (how to start the server), `AIPASS_AUTOSTART=0`.
+
+Run the server yourself with `uv run ge-serve` (`--port`, `--effort`, `--web`, `--api-key`, `--idle-exit`, `--keep-sessions`). Endpoints: `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` (streaming or not).
+
+How it works:
+
+- **Tools:** pi's tool definitions are rendered into the prompt with the same `<tool_call>` tag protocol agent mode uses. Tags in the reply are parsed into native `tool_calls`. Text is streamed as it arrives, but anything that could be a tag is held back. A call with bad JSON, an unknown tool or missing required arguments is sent back to the model once to fix, then dropped with a note.
+- **Sessions:** the first request of a conversation opens a Gemini Enterprise session with the whole prompt. Each follow-up that extends a known conversation sends only the new tool results or user text to the same session. Anything else (a retry, an edit, compaction) replays the conversation into a new session. Sessions are deleted when they fall out of the cache or the server stops.
+- **Thinking:** pi's thinking level maps to Gemini thinking (`off`, `minimal`, `low`, `medium`, `high`), and thoughts stream as `reasoning_content`.
+- **Errors:** server skips, 429s and 5xx errors are retried (2s, 5s, 15s) as long as nothing has been streamed yet. A used-up daily quota returns HTTP 429 "quota exceeded", which pi does not retry. A transient failure that outlasts the retries returns 503 "service temporarily unavailable", which pi retries. Failures after streaming started are sent as an SSE `error` event.
+- **Usage:** token counts are estimates (4 characters per token) over the whole conversation, so pi's context tracking and compaction still work.
+- **Security:** the server listens on 127.0.0.1, rejects other `Host` headers (DNS rebinding) and non-JSON requests, and requires `--api-key` to bind anywhere else. Web grounding is off unless `--web` is given. Requests and replies are logged to a 0600 JSONL file in `~/.cache/aipass-cli/transcripts/` unless `--no-transcript` is given.
+- **Limits:** text input only (images are replaced with a note), and the context window is set to 200k tokens.
+
 ## Evals
 
 `ge-eval` runs the agent on the tasks in `evals/tasks/` against live models and scores each run automatically.

@@ -1,0 +1,196 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from aipass_cli.bridge import (
+    BRIDGE_PREAMBLE,
+    BridgeError,
+    Message,
+    NarrationStreamer,
+    SessionCache,
+    fingerprint,
+    parse_reply,
+    parse_request,
+    render_full_prompt,
+    render_turn,
+    resolve_reasoning_effort,
+    split_tail,
+)
+from aipass_cli.models import EFFORT_LEVELS
+
+READ_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "read",
+        "description": "Read a file.\n  Returns its text.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+}
+
+
+def _body(messages, **extra):
+    return {"model": "gemini-3.5-flash", "messages": messages, "tools": [READ_TOOL], **extra}
+
+
+def test_parse_request_normalizes_roles_content_and_tool_calls():
+    req = parse_request(
+        _body(
+            [
+                {"role": "system", "content": "You are pi."},
+                {"role": "developer", "content": "Be brief."},
+                {"role": "user", "content": [{"type": "text", "text": "look"},
+                                             {"type": "image_url", "image_url": {"url": "data:"}}]},
+                {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "read", "arguments": '{"path": "a.py"}'}}]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "print(1)"},
+            ],
+            stream=True,
+            stream_options={"include_usage": True},
+            reasoning_effort="low",
+        )
+    )
+    assert req.system == "You are pi.\n\nBe brief."
+    assert [m.role for m in req.messages] == ["user", "assistant", "tool"]
+    assert "[image omitted" in req.messages[0].text
+    assert req.messages[1].tool_calls == [{"id": "call_1", "name": "read", "arguments": {"path": "a.py"}}]
+    assert req.messages[2].name == "read"  # filled from the matching call
+    assert req.stream and req.include_usage and req.reasoning_effort == "low"
+    assert req.tools[0].name == "read"
+
+
+@pytest.mark.parametrize(
+    "body,match",
+    [
+        ({"messages": [{"role": "user", "content": "x"}]}, "model"),
+        ({"model": "m", "messages": []}, "messages"),
+        ({"model": "m", "messages": [{"role": "wizard", "content": "x"}]}, "unsupported role"),
+        ({"model": "m", "messages": [{"role": "assistant", "tool_calls": [
+            {"id": "c", "function": {"name": "read", "arguments": "{bad"}}]}]}, "not valid JSON"),
+        ({"model": "m", "messages": [{"role": "system", "content": "only system"}]}, "no user message"),
+    ],
+)
+def test_parse_request_rejects_bad_input(body, match):
+    with pytest.raises(BridgeError, match=match):
+        parse_request(body)
+
+
+def test_first_turn_prompt_has_preamble_instructions_tools_and_request():
+    req = parse_request(_body([{"role": "system", "content": "SYS"}, {"role": "user", "content": "hello"}]))
+    prompt = render_full_prompt(req)
+    assert prompt.startswith(BRIDGE_PREAMBLE)
+    assert "# Client instructions\n\nSYS" in prompt
+    assert '- read: Read a file. Returns its text.' in prompt
+    assert '"required":["path"]' in prompt
+    assert prompt.endswith("# Request\n\nhello")
+
+
+def test_replay_prompt_contains_history_and_latest_messages():
+    req = parse_request(_body([
+        {"role": "user", "content": "fix it"},
+        {"role": "assistant", "content": "Reading.", "tool_calls": [
+            {"id": "c1", "function": {"name": "read", "arguments": '{"path":"a"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "body"},
+    ]))
+    prompt = render_full_prompt(req)
+    assert "<user>\nfix it\n</user>" in prompt
+    assert '<assistant>\nReading.\n<tool_call name="read">{"path": "a"}</tool_call>\n</assistant>' in prompt
+    assert '# Latest messages\n\n<tool_result name="read">body</tool_result>' in prompt
+    assert prompt.endswith("Continue the conversation as the assistant.")
+
+
+def test_tool_choice_notes():
+    req = parse_request(_body([{"role": "user", "content": "x"}], tool_choice="required"))
+    assert "must call at least one tool" in render_turn(req.messages, req)
+    req = parse_request(_body([{"role": "user", "content": "x"}], tool_choice="none"))
+    assert "No tools are available" in render_full_prompt(req)
+
+
+def test_split_tail():
+    msgs = [Message("user", "a"), Message("assistant", "b"), Message("tool", "c"), Message("user", "d")]
+    history, tail = split_tail(msgs)
+    assert [m.text for m in history] == ["a", "b"]
+    assert [m.text for m in tail] == ["c", "d"]
+    assert split_tail([Message("user", "a")]) == ([], [Message("user", "a")])
+
+
+def test_parse_reply_validates_against_tools():
+    tools = parse_request(_body([{"role": "user", "content": "x"}])).tools
+    text = (
+        "Let me look.\n"
+        '<tool_call name="read">{"path": "a.py"}</tool_call>\n'
+        '<tool_call name="nope">{}</tool_call>\n'
+        '<tool_call name="read">{}</tool_call>\n'
+        '<tool_call name="read">{oops}</tool_call>\n'
+        "```\n<tool_call name=\"read\">{\"path\": \"example\"}</tool_call>\n```\n"
+    )
+    r = parse_reply(text, tools)
+    assert [(c["name"], c["arguments"]) for c in r.tool_calls] == [("read", {"path": "a.py"})]
+    assert r.tool_calls[0]["id"].startswith("call_")
+    assert len(r.errors) == 3
+    assert any("unknown tool" in e for e in r.errors)
+    assert any("missing required argument(s): path" in e for e in r.errors)
+    assert any("Invalid JSON" in e for e in r.errors)
+    assert r.text.startswith("Let me look.")
+    assert '"path": "example"' in r.text  # fenced example stays as text
+
+
+def _stream(text: str, size: int) -> tuple[str, NarrationStreamer]:
+    s = NarrationStreamer()
+    out = "".join(s.feed(text[i : i + size]) for i in range(0, len(text), size))
+    return out, s
+
+
+@pytest.mark.parametrize("size", [1, 3, 7, 100])
+def test_narration_streamer_never_leaks_tags(size):
+    tools = parse_request(_body([{"role": "user", "content": "x"}])).tools
+    text = 'Checking <b> now.\n<tool_call name="read">{"path": "a"}</tool_call>\nafter'
+    out, s = _stream(text, size)
+    assert "<tool_call" not in out and "<tool_c" not in out
+    assert out == "Checking <b> now.\n"
+    narration = parse_reply(text, tools).text
+    assert out + s.finish(narration) == narration
+
+
+@pytest.mark.parametrize("size", [1, 2, 5])
+def test_narration_streamer_releases_lookalikes(size):
+    text = "a <tool_cabinet> b <tool"
+    out, s = _stream(text, size)
+    assert out == "a <tool_cabinet> b "  # trailing "<tool" is held until the end
+    assert s.finish(text) == "<tool"
+
+
+def test_fingerprint_ignores_ids_and_argument_formatting():
+    a = [Message("user", "x"),
+         Message("assistant", "Reading. ", tool_calls=[{"id": "1", "name": "read", "arguments": {"b": 1, "a": 2}}])]
+    b = [Message("user", "x"),
+         Message("assistant", "Reading.", tool_calls=[{"id": "zz", "name": "read", "arguments": {"a": 2, "b": 1}}])]
+    assert fingerprint("s", [], a) == fingerprint("s", [], b)
+    assert fingerprint("s", [], a) != fingerprint("other", [], a)
+
+
+def test_session_cache_takes_once_and_evicts():
+    evicted = []
+    cache = SessionCache(max_entries=2, on_evict=evicted.append)
+    cache.put("k1", "s1")
+    cache.put("k2", "s2")
+    cache.put("k3", "s3")
+    assert evicted == ["s1"]
+    assert cache.take("k2") == "s2"
+    assert cache.take("k2") is None
+    assert cache.drain() == ["s3"]
+
+
+def test_resolve_reasoning_effort():
+    auto = EFFORT_LEVELS[0]
+    assert resolve_reasoning_effort("none", auto).slug == "off"
+    assert resolve_reasoning_effort("xhigh", auto).slug == "high"
+    assert resolve_reasoning_effort("medium", auto).slug == "medium"
+    assert resolve_reasoning_effort(None, auto) is auto
+    assert resolve_reasoning_effort("weird", auto) is auto

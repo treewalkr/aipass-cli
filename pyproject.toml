@@ -14,6 +14,7 @@ dependencies = [
 ge = "aipass_cli.cli:main"
 gemini-enterprise = "aipass_cli.cli:main"
 ge-eval = "aipass_cli.evals:main"
+ge-serve = "aipass_cli.server:main"
 
 [dependency-groups]
 dev = [

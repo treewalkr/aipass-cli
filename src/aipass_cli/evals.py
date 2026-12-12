@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agent import AGENT_PREAMBLE, AgentConfig, run_agent_turn
-from .auth import AUTH_CACHE_FILE, AuthError, AuthManager
+from .auth import AUTH_CACHE_FILE, AuthError, AuthManager, LockedAuth
 from .client import ApiError, GeminiEnterpriseClient
 from .models import EFFORT_LEVELS, EffortOption, ModelOption, resolve_effort, resolve_model
 from .transcript import Transcript, read_transcript
@@ -433,22 +433,6 @@ def compare(old: list[EvalResult], new: list[EvalResult]) -> str:
 
 # --- CLI ---------------------------------------------------------------------
 
-class _LockedAuth:
-    """Serialize auth access so parallel workers never refresh concurrently."""
-
-    def __init__(self, inner: AuthManager) -> None:
-        self._inner = inner
-        self._lock = threading.Lock()
-
-    def get_state(self, force_refresh: bool = False):
-        with self._lock:
-            return self._inner.get_state(force_refresh=force_refresh)
-
-    def refresh(self):
-        with self._lock:
-            return self._inner.refresh()
-
-
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="ge-eval",
@@ -508,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     out_dir = args.out or DEFAULT_RESULTS_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
-    auth = _LockedAuth(AuthManager(cache_path=AUTH_CACHE_FILE))
+    auth = LockedAuth(AuthManager(cache_path=AUTH_CACHE_FILE))
     try:
         with GeminiEnterpriseClient(auth_manager=auth) as client:  # type: ignore[arg-type]
             catalog = client.list_models()

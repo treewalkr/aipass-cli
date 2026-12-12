@@ -1,0 +1,489 @@
+"""Translate OpenAI Chat Completions requests to Gemini Enterprise turns and back.
+
+``widgetStreamAssist`` has no system prompt, no function calling and keeps history in a
+server-side session. This module:
+
+- renders the system prompt, tool declarations and conversation as one text prompt that
+  teaches the ``<tool_call>`` tag protocol (the same protocol agent mode uses);
+- parses a model reply into narration text and OpenAI-style tool calls;
+- maps a conversation prefix to the server session that already holds it, so a follow-up
+  request sends only the new messages (tool results, user text) instead of replaying the
+  whole conversation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import secrets
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .agent import _scan_tool_calls, _strip_spans
+from .models import EFFORT_LEVELS, EffortOption
+
+BRIDGE_PREAMBLE = """\
+You are the language model behind a coding-agent client. The client runs on the user's \
+machine and executes the tools listed below for you, so you do have file, terminal and \
+tool access through them; never say otherwise.
+
+To call a tool, output one tag per call with a JSON object of arguments, outside any \
+code block:
+<tool_call name="TOOL_NAME">{"argument": "value"}</tool_call>
+
+Rules:
+- Only call tools listed under "Tools", with arguments matching their JSON schema.
+- You may make several calls in one reply. After your calls, stop and wait: the client \
+runs them and answers with <tool_result> blocks. Never write <tool_result> yourself and \
+never guess a result.
+- When no tool is needed, reply normally with no tool_call tag.
+- The client's instructions below come from the coding agent and take priority over \
+your usual assistant behaviour."""
+
+NO_TOOLS_NOTE = "No tools are available in this conversation; reply with text only."
+REQUIRED_TOOL_NOTE = "You must call at least one tool in your next reply."
+
+CHARS_PER_TOKEN = 4
+
+# OpenAI-style reasoning_effort values to Gemini Enterprise effort slugs.
+_EFFORT_MAP = {
+    "none": "off",
+    "off": "off",
+    "minimal": "minimal",
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "xhigh": "high",
+    "max": "high",
+}
+
+
+class BridgeError(ValueError):
+    """The request cannot be translated (HTTP 400)."""
+
+
+def estimate_tokens(text: str) -> int:
+    return math.ceil(len(text) / CHARS_PER_TOKEN)
+
+
+def resolve_reasoning_effort(value: Any, default: EffortOption) -> EffortOption:
+    if not isinstance(value, str) or not value:
+        return default
+    slug = _EFFORT_MAP.get(value.lower())
+    return next((e for e in EFFORT_LEVELS if e.slug == slug), default)
+
+
+# --- request normalization ------------------------------------------------------
+
+
+@dataclass
+class ToolSpec:
+    name: str
+    description: str
+    parameters: dict[str, Any]
+
+
+@dataclass
+class Message:
+    role: str  # "user" | "assistant" | "tool" | "system"
+    text: str = ""
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)  # {"id", "name", "arguments": dict}
+    tool_call_id: str = ""
+    name: str = ""
+
+    def canonical(self) -> Any:
+        """Stable form used for prefix fingerprints: ignores ids and formatting."""
+        if self.role == "assistant":
+            calls = [
+                [c["name"], json.dumps(c["arguments"], sort_keys=True, ensure_ascii=False)]
+                for c in self.tool_calls
+            ]
+            return ["assistant", self.text.strip(), calls]
+        if self.role == "tool":
+            return ["tool", self.text]
+        return [self.role, self.text]
+
+
+@dataclass
+class ChatRequest:
+    model: str
+    system: str
+    tools: list[ToolSpec]
+    messages: list[Message]  # non-system messages, in order
+    stream: bool = False
+    include_usage: bool = False
+    reasoning_effort: str | None = None
+    tool_choice: Any = None
+
+
+def _content_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                kind = part.get("type")
+                if kind in ("text", "input_text"):
+                    parts.append(str(part.get("text", "")))
+                elif kind in ("image_url", "input_image", "image"):
+                    parts.append("[image omitted: this model accepts text only]")
+        return "\n".join(parts)
+    raise BridgeError("message content must be a string or a list of parts")
+
+
+def _parse_arguments(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if raw in (None, ""):
+        return {}
+    if isinstance(raw, str):
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise BridgeError(f"tool call arguments are not valid JSON: {exc}") from exc
+        if isinstance(value, dict):
+            return value
+    raise BridgeError("tool call arguments must be a JSON object")
+
+
+def parse_request(body: Any) -> ChatRequest:
+    if not isinstance(body, dict):
+        raise BridgeError("request body must be a JSON object")
+    model = body.get("model")
+    if not isinstance(model, str) or not model:
+        raise BridgeError("'model' is required")
+    raw_messages = body.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise BridgeError("'messages' must be a non-empty list")
+
+    system_parts: list[str] = []
+    messages: list[Message] = []
+    for i, raw in enumerate(raw_messages):
+        if not isinstance(raw, dict):
+            raise BridgeError(f"messages[{i}] must be an object")
+        role = raw.get("role")
+        text = _content_text(raw.get("content"))
+        if role in ("system", "developer"):
+            if messages:
+                # A mid-conversation instruction: keep it in place as a user-visible note.
+                messages.append(Message("system", text))
+            else:
+                system_parts.append(text)
+        elif role == "user":
+            messages.append(Message("user", text))
+        elif role == "assistant":
+            calls = []
+            for tc in raw.get("tool_calls") or []:
+                fn = (tc or {}).get("function") or {}
+                if not fn.get("name"):
+                    raise BridgeError(f"messages[{i}]: tool call without a function name")
+                calls.append(
+                    {
+                        "id": str(tc.get("id") or ""),
+                        "name": fn["name"],
+                        "arguments": _parse_arguments(fn.get("arguments")),
+                    }
+                )
+            messages.append(Message("assistant", text, tool_calls=calls))
+        elif role in ("tool", "function"):
+            messages.append(
+                Message(
+                    "tool",
+                    text,
+                    tool_call_id=str(raw.get("tool_call_id") or ""),
+                    name=str(raw.get("name") or ""),
+                )
+            )
+        else:
+            raise BridgeError(f"messages[{i}]: unsupported role {role!r}")
+
+    if not messages:
+        raise BridgeError("the conversation has no user message")
+
+    tools: list[ToolSpec] = []
+    for i, raw in enumerate(body.get("tools") or []):
+        fn = (raw or {}).get("function") if isinstance(raw, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            raise BridgeError(f"tools[{i}] must be a function tool with a name")
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        tools.append(ToolSpec(fn["name"], str(fn.get("description") or ""), params))
+
+    # Fill in missing tool names on tool results from the matching call.
+    names = {c["id"]: c["name"] for m in messages for c in m.tool_calls if c["id"]}
+    for m in messages:
+        if m.role == "tool" and not m.name:
+            m.name = names.get(m.tool_call_id, "tool")
+
+    stream_options = body.get("stream_options") or {}
+    return ChatRequest(
+        model=model,
+        system="\n\n".join(p for p in system_parts if p),
+        tools=tools,
+        messages=messages,
+        stream=bool(body.get("stream")),
+        include_usage=bool(stream_options.get("include_usage")) if isinstance(stream_options, dict) else False,
+        reasoning_effort=body.get("reasoning_effort"),
+        tool_choice=body.get("tool_choice"),
+    )
+
+
+# --- prompt rendering -----------------------------------------------------------
+
+
+def _tag_call(name: str, arguments: dict[str, Any]) -> str:
+    return f'<tool_call name="{name}">{json.dumps(arguments, ensure_ascii=False)}</tool_call>'
+
+
+def render_tool_result(m: Message) -> str:
+    return f'<tool_result name="{m.name}">{m.text}</tool_result>'
+
+
+def render_tools(tools: list[ToolSpec]) -> str:
+    lines = []
+    for t in tools:
+        schema = json.dumps(t.parameters, ensure_ascii=False, separators=(",", ":"))
+        desc = " ".join(t.description.split())
+        lines.append(f"- {t.name}: {desc}\n  parameters: {schema}")
+    return "\n".join(lines)
+
+
+def _tool_choice_note(req: ChatRequest) -> str:
+    choice = req.tool_choice
+    if choice == "required":
+        return REQUIRED_TOOL_NOTE
+    if isinstance(choice, dict):
+        name = (choice.get("function") or {}).get("name")
+        if name:
+            return f"You must call the tool {name} in your next reply."
+    return ""
+
+
+def render_header(req: ChatRequest) -> str:
+    parts = [BRIDGE_PREAMBLE]
+    if req.system:
+        parts.append("# Client instructions\n\n" + req.system)
+    if req.tools and req.tool_choice != "none":
+        parts.append("# Tools\n\n" + render_tools(req.tools))
+    else:
+        parts.append("# Tools\n\n" + NO_TOOLS_NOTE)
+    return "\n\n".join(parts)
+
+
+def render_turn(messages: list[Message], req: ChatRequest | None = None) -> str:
+    """Render messages that follow the model's last reply, as one new turn."""
+    chunks: list[str] = []
+    for m in messages:
+        if m.role == "tool":
+            chunks.append(render_tool_result(m))
+        elif m.role == "system":
+            chunks.append(f"[Client instruction] {m.text}")
+        elif m.role == "user":
+            chunks.append(m.text)
+        else:
+            raise BridgeError("render_turn got an assistant message")
+    if req is not None:
+        note = _tool_choice_note(req)
+        if note:
+            chunks.append(note)
+    return "\n\n".join(chunks)
+
+
+def render_transcript(messages: list[Message]) -> str:
+    out: list[str] = []
+    for m in messages:
+        if m.role == "user":
+            out.append(f"<user>\n{m.text}\n</user>")
+        elif m.role == "system":
+            out.append(f"<client_instruction>\n{m.text}\n</client_instruction>")
+        elif m.role == "assistant":
+            body = "\n".join(
+                [m.text.strip()] + [_tag_call(c["name"], c["arguments"]) for c in m.tool_calls]
+            ).strip()
+            out.append(f"<assistant>\n{body}\n</assistant>")
+        else:
+            out.append(render_tool_result(m))
+    return "\n\n".join(out)
+
+
+def split_tail(messages: list[Message]) -> tuple[list[Message], list[Message]]:
+    """Split into (history up to and including the last assistant message, new messages)."""
+    last = max((i for i, m in enumerate(messages) if m.role == "assistant"), default=-1)
+    return messages[: last + 1], messages[last + 1 :]
+
+
+def render_full_prompt(req: ChatRequest) -> str:
+    """Prompt for a fresh session: header, replayed history, then the new turn."""
+    history, tail = split_tail(req.messages)
+    header = render_header(req)
+    if not history:
+        return f"{header}\n\n# Request\n\n{render_turn(tail, req)}"
+    parts = [
+        header,
+        "# Conversation so far\n\nThe earlier turns of this conversation, for context. "
+        "Your own earlier replies are shown in <assistant> blocks; do not repeat them.\n\n"
+        + render_transcript(history),
+    ]
+    if tail:
+        parts.append("# Latest messages\n\n" + render_turn(tail, req))
+    parts.append("Continue the conversation as the assistant.")
+    return "\n\n".join(parts)
+
+
+# --- reply parsing --------------------------------------------------------------
+
+
+@dataclass
+class ParsedReply:
+    text: str
+    tool_calls: list[dict[str, Any]]  # {"id", "name", "arguments": dict}
+    errors: list[str]
+
+
+def _check_args(spec: ToolSpec | None, args: dict[str, Any]) -> str | None:
+    if spec is None:
+        return None
+    required = spec.parameters.get("required") or []
+    missing = [r for r in required if isinstance(r, str) and r not in args]
+    if missing:
+        return f"missing required argument(s): {', '.join(missing)}"
+    return None
+
+
+def parse_reply(text: str, tools: list[ToolSpec]) -> ParsedReply:
+    specs = {t.name: t for t in tools}
+    scanned = _scan_tool_calls(text)
+    narration = _strip_spans(text, [(a, b) for _, a, b in scanned])
+    calls: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for call, _, _ in scanned:
+        if call.error:
+            errors.append(f"{call.name}: {call.error}")
+            continue
+        if specs and call.name not in specs:
+            errors.append(f"{call.name}: unknown tool (available: {', '.join(specs)})")
+            continue
+        problem = _check_args(specs.get(call.name), call.args)
+        if problem:
+            errors.append(f"{call.name}: {problem}")
+            continue
+        calls.append(
+            {"id": "call_" + secrets.token_hex(8), "name": call.name, "arguments": call.args}
+        )
+    return ParsedReply(narration, calls, errors)
+
+
+def repair_prompt(errors: list[str]) -> str:
+    listing = "\n".join(f"- {e}" for e in errors)
+    return (
+        "<tool_result name=\"client\" is_error=\"true\">Some of your tool calls could not be "
+        f"used:\n{listing}\nRe-send only the corrected calls as <tool_call> tags with valid "
+        "JSON arguments. Calls that were valid have been accepted; do not repeat them.</tool_result>"
+    )
+
+
+class NarrationStreamer:
+    """Emit reply text as it streams, holding back anything that may be a tool-call tag.
+
+    Text is released up to the first ``<tool_call`` (or a trailing partial ``<tool_c``);
+    after a tag starts, nothing more is streamed and the remainder is settled once the
+    full reply is known. What was emitted is always a prefix of the final narration.
+    """
+
+    _TAG = "<tool_call"
+
+    def __init__(self) -> None:
+        self.buffer = ""
+        self.emitted = ""
+        self.blocked = False
+
+    def feed(self, chunk: str) -> str:
+        self.buffer += chunk
+        if self.blocked:
+            return ""
+        idx = self.buffer.find(self._TAG, len(self.emitted))
+        if idx >= 0:
+            self.blocked = True
+            safe_end = idx
+        else:
+            safe_end = len(self.buffer)
+            # Hold back a trailing prefix of "<tool_call".
+            for k in range(min(len(self._TAG) - 1, len(self.buffer)), 0, -1):
+                if self._TAG.startswith(self.buffer[-k:]):
+                    safe_end = len(self.buffer) - k
+                    break
+        # A tag inside a code fence also blocks streaming. The parser keeps such a tag as
+        # narration, so finish() still releases it and the emitted text stays a prefix.
+        out = self.buffer[len(self.emitted) : safe_end]
+        self.emitted += out
+        return out
+
+    def finish(self, narration: str) -> str:
+        """Return the narration not yet emitted."""
+        if narration.startswith(self.emitted):
+            return narration[len(self.emitted) :]
+        # Should not happen; fall back to sending nothing more than the difference.
+        return ""
+
+
+# --- session reuse --------------------------------------------------------------
+
+
+def fingerprint(req_system: str, tools: list[ToolSpec], messages: list[Message]) -> str:
+    payload = json.dumps(
+        [
+            req_system,
+            [[t.name, t.description, t.parameters] for t in tools],
+            [m.canonical() for m in messages],
+        ],
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+class SessionCache:
+    """Map a conversation-prefix fingerprint to the server session that holds it.
+
+    Each entry is used at most once (``take`` removes it): a retried or regenerated
+    request with the same prefix replays into a fresh session instead of stacking a
+    duplicate turn on the old one. Evicted sessions are passed to ``on_evict``.
+    """
+
+    def __init__(self, max_entries: int = 64, on_evict: Callable[[str], None] | None = None) -> None:
+        self._entries: OrderedDict[str, str] = OrderedDict()
+        self._max = max_entries
+        self._on_evict = on_evict
+        self._lock = threading.Lock()
+
+    def take(self, key: str) -> str | None:
+        with self._lock:
+            return self._entries.pop(key, None)
+
+    def put(self, key: str, session: str) -> None:
+        evicted: list[str] = []
+        with self._lock:
+            self._entries[key] = session
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                _, old = self._entries.popitem(last=False)
+                evicted.append(old)
+        for s in evicted:
+            if self._on_evict:
+                self._on_evict(s)
+
+    def drain(self) -> list[str]:
+        with self._lock:
+            sessions = list(self._entries.values())
+            self._entries.clear()
+        return sessions
+
+    def __len__(self) -> int:
+        return len(self._entries)
