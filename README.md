@@ -1,0 +1,75 @@
+# aipass-cli (`ge`)
+
+A lightweight Claude Code–style Python CLI for chatting with **Gemini Enterprise** using your **AiPass** login in **Ardia** browser.
+
+## Quick start
+
+```bash
+# Install dependencies into .venv
+uv sync
+
+# Start interactive chat
+uv run ge
+
+# Choose a specific model and thinking effort
+uv run ge -m neon -e high
+
+# One-shot prompt (cleans up temp session automatically)
+uv run ge -p "Explain Python asyncio in 3 bullets"
+
+# Pipe input
+git diff | uv run ge -p "Review this diff"
+
+# List available Gemini Enterprise models
+uv run ge --list-models
+```
+
+Optional global command install:
+
+```bash
+uv tool install -e .
+ge
+```
+
+## Agent mode
+
+Agent mode lets Gemini use three local tools in your working directory, so it can read code, edit files and run commands to finish a task.
+
+```bash
+# One-shot task; write/bash ask for confirmation on a TTY
+uv run ge --agent -p "Read README.md and summarize it in one sentence"
+
+# Allow write/bash without asking (pair with --no-web, see below)
+uv run ge --agent --yes --no-web -p "Run the tests and fix the first failure"
+```
+
+In the interactive chat, `/agent` toggles agent mode and `/max-steps <n>` sets the step cap.
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `read` | `{"path", "offset"?, "limit"?}` | Line-numbered slice; always allowed |
+| `write` | `{"path", "content"}` | Creates or overwrites the whole file; needs approval |
+| `bash` | `{"command", "timeout"?}` | Runs in the working directory (default 30s, max 600s); needs approval |
+
+- **Approval:** `write` and `bash` run only after a `y` answer on the terminal, or with `--yes`. Without a TTY they are denied, and the denial goes back to the model.
+- **Step cap:** `--max-steps N` (default 12) limits model turns per task; the loop stops before running the tool calls of the last step.
+- **Prompt injection:** with web grounding on, text from web pages reaches the model and could ask it to run a command. Use `--no-web` whenever you use `--yes`.
+- The protocol is tag-based (`<tool_call>` / `<tool_result>` in the message text), and each tool result is capped at 2000 lines / 50KB.
+
+## Interactive commands
+
+| Command | Action |
+|---|---|
+| `/model [name\|#]` | List or switch models (`auto`, `neon`, `hydrogen`, `carbon`, `argon`, `3.8-flash`, `3.5-flash`, `3.1-pro`) |
+| `/effort [level\|#]` | Set thinking effort level (`auto`, `off`, `minimal`, `low`, `medium`, `high`) |
+| `/agent` | Toggle agent mode (local `read` / `write` / `bash` tools) |
+| `/max-steps <n>` | Set the agent step cap (default 12) |
+| `/new` | Start a fresh conversation |
+| `/sessions` | List recent Gemini Enterprise sessions |
+| `/resume <#\|id>` | Resume a previous conversation |
+| `/delete` | Delete the current session on the server |
+| `/web` | Toggle Google Web Search grounding on/off |
+| `/thinking` | Toggle full thinking trace vs. compact spinner |
+| `/auth` | Force-refresh credentials from Ardia |
+| `/clear` | Clear the terminal |
+| `/exit` | Quit (`Ctrl+D` also exits; `Alt+Enter` inserts a newline) |

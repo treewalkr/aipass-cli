@@ -1,0 +1,907 @@
+"""Claude Code-style interactive CLI for Gemini Enterprise."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable
+
+from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.formatted_text import HTML
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.key_binding import KeyBindings
+from rich.console import Console, Group
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
+
+from .agent import AgentConfig, AgentError, ToolCall, run_agent_turn
+from .auth import AUTH_CACHE_FILE, DEFAULT_CACHE_DIR, AuthError, AuthManager
+from .client import ApiError, GeminiEnterpriseClient, SessionSummary
+from .models import (
+    DEFAULT_MODELS,
+    EFFORT_LEVELS,
+    EffortOption,
+    ModelOption,
+    resolve_effort,
+    resolve_model,
+)
+from .stream_parser import StreamEvent
+
+HISTORY_FILE = DEFAULT_CACHE_DIR / "history"
+
+SLASH_COMMANDS: list[tuple[str, str]] = [
+    ("/help", "Show available commands and shortcuts"),
+    ("/model", "List or switch model (e.g. /model neon, /model auto)"),
+    ("/effort", "Set thinking effort level (auto, off, minimal, low, medium, high)"),
+    ("/new", "Start a new conversation"),
+    ("/sessions", "List recent Gemini Enterprise sessions"),
+    ("/resume", "Resume a session by number or ID (e.g. /resume 1)"),
+    ("/delete", "Delete the current session on the server"),
+    ("/agent", "Toggle agent mode (read/write/bash tools)"),
+    ("/max-steps", "Set the agent step cap (e.g. /max-steps 12)"),
+    ("/web", "Toggle Google Web Search grounding on/off"),
+    ("/thinking", "Toggle full thinking output on/off"),
+    ("/auth", "Refresh authentication from Ardia"),
+    ("/clear", "Clear the screen"),
+    ("/exit", "Exit the CLI"),
+]
+
+
+class SlashCompleter(Completer):
+    """Tab-completes slash commands and `/model <name>` arguments."""
+
+    def __init__(self, get_models: callable) -> None:
+        self._get_models = get_models
+
+    def get_completions(self, document, complete_event) -> Iterable[Completion]:
+        text = document.text_before_cursor
+        if not text.startswith("/"):
+            return
+
+        if " " not in text:
+            prefix = text.lower()
+            for cmd, desc in SLASH_COMMANDS:
+                if cmd.startswith(prefix):
+                    yield Completion(cmd, start_position=-len(text), display_meta=desc)
+            return
+
+        parts = text.split(maxsplit=1)
+        cmd = parts[0].lower()
+        arg = parts[1] if len(parts) > 1 else ""
+        if cmd == "/model":
+            q = arg.lower()
+            for m in self._get_models():
+                slug = m.slug
+                if q in slug.lower() or q in m.display_name.lower():
+                    yield Completion(
+                        slug,
+                        start_position=-len(arg),
+                        display=m.display_name,
+                        display_meta=m.description,
+                    )
+        elif cmd == "/effort":
+            q = arg.lower()
+            for opt in EFFORT_LEVELS:
+                if q in opt.slug.lower() or q in opt.display_name.lower():
+                    yield Completion(
+                        opt.slug,
+                        start_position=-len(arg),
+                        display=opt.display_name,
+                        display_meta=opt.description,
+                    )
+
+
+@dataclass
+class ChatState:
+    client: GeminiEnterpriseClient
+    console: Console
+    models: list[ModelOption] = field(default_factory=lambda: list(DEFAULT_MODELS))
+    current_model: ModelOption = field(default_factory=lambda: DEFAULT_MODELS[0])
+    effort: EffortOption = field(default_factory=lambda: EFFORT_LEVELS[0])
+    session_name: str | None = None
+    session_title: str = ""
+    web_search: bool = True
+    show_thinking: bool = False
+    recent_sessions: list[SessionSummary] = field(default_factory=list)
+    agent_mode: bool = False
+    max_steps: int = 12
+
+
+def _extract_thought_headline(thought_text: str) -> str:
+    """Extract the latest bold heading from Gemini's thinking stream, e.g. **Planning**."""
+    matches = re.findall(r"\*\*([^\n*]{2,80})\*\*", thought_text)
+    if matches:
+        return matches[-1].strip()
+    lines = [ln.strip() for ln in thought_text.splitlines() if ln.strip()]
+    return lines[-1][:72] if lines else "Thinking…"
+
+
+def _render_banner(state: ChatState) -> None:
+    model_str = state.current_model.display_name
+    effort_str = (
+        f"[dim]{state.effort.slug}[/dim]"
+        if state.effort.slug == "auto"
+        else f"[yellow]{state.effort.slug}[/yellow]"
+    )
+    web_str = "[green]on[/green]" if state.web_search else "[dim]off[/dim]"
+    think_str = "[green]full[/green]" if state.show_thinking else "[dim]compact[/dim]"
+    agent_str = "[green]on[/green]" if state.agent_mode else "[dim]off[/dim]"
+    if state.session_name:
+        sid = state.session_name.rsplit("/", 1)[-1][-8:]
+        sess_str = f"[cyan]…{sid}[/cyan]"
+        if state.session_title:
+            sess_str += f" ({state.session_title})"
+    else:
+        sess_str = "[dim]new chat[/dim]"
+
+    body = (
+        f"[bold cyan]Gemini Enterprise[/bold cyan]  [dim]via AiPass / Ardia[/dim]\n"
+        f"[dim]Model:[/dim] [bold]{model_str}[/bold]  "
+        f"[dim]· Effort:[/dim] {effort_str}  "
+        f"[dim]· Web:[/dim] {web_str}  "
+        f"[dim]· Thinking:[/dim] {think_str}  "
+        f"[dim]· Agent:[/dim] {agent_str}  "
+        f"[dim]· Session:[/dim] {sess_str}\n"
+        f"[dim]Type a message, /help for commands, Alt+Enter for newline, Ctrl+D to exit[/dim]"
+    )
+    state.console.print(Panel(body, border_style="cyan", padding=(0, 1)))
+
+
+def _print_help(console: Console) -> None:
+    table = Table(show_header=False, box=None, padding=(0, 2))
+    table.add_column("Command", style="bold cyan", no_wrap=True)
+    table.add_column("Description", style="dim")
+    for cmd, desc in SLASH_COMMANDS:
+        table.add_row(cmd, desc)
+    console.print(table)
+
+
+def _print_models(state: ChatState) -> None:
+    table = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
+    table.add_column("#", style="dim", justify="right")
+    table.add_column("Model", style="bold")
+    table.add_column("ID", style="cyan")
+    table.add_column("Description", style="dim")
+    for idx, m in enumerate(state.models, start=1):
+        marker = "● " if m.model_id == state.current_model.model_id else "  "
+        table.add_row(str(idx), f"{marker}{m.display_name}", m.slug, m.description)
+    state.console.print(table)
+    state.console.print("[dim]Use /model <number|id|name> to switch.[/dim]")
+
+
+def _print_efforts(state: ChatState) -> None:
+    table = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
+    table.add_column("#", style="dim", justify="right")
+    table.add_column("Effort", style="bold")
+    table.add_column("ID", style="cyan")
+    table.add_column("Description", style="dim")
+    for idx, opt in enumerate(EFFORT_LEVELS, start=1):
+        marker = "● " if opt.slug == state.effort.slug else "  "
+        table.add_row(str(idx), f"{marker}{opt.display_name}", opt.slug, opt.description)
+    state.console.print(table)
+    state.console.print("[dim]Use /effort <level|number> to switch.[/dim]")
+
+
+def _print_sessions(state: ChatState) -> None:
+    try:
+        sessions = state.client.list_sessions(page_size=20)
+    except (ApiError, AuthError) as exc:
+        state.console.print(f"[red]Error listing sessions:[/red] {exc}")
+        return
+
+    state.recent_sessions = sessions
+    if not sessions:
+        state.console.print("[dim]No recent sessions found.[/dim]")
+        return
+
+    table = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
+    table.add_column("#", style="dim", justify="right")
+    table.add_column("Title", style="bold")
+    table.add_column("Session ID", style="cyan")
+    table.add_column("Updated", style="dim")
+    for idx, s in enumerate(sessions, start=1):
+        marker = "● " if s.name == state.session_name else "  "
+        updated = s.update_time[:19].replace("T", " ") if s.update_time else ""
+        table.add_row(str(idx), f"{marker}{s.display_name}", s.session_id, updated)
+    state.console.print(table)
+    state.console.print("[dim]Use /resume <number|session_id> to continue a conversation.[/dim]")
+
+
+def _resume_session(state: ChatState, arg: str) -> None:
+    target = arg.strip()
+    if not target:
+        _print_sessions(state)
+        return
+
+    if target.isdigit():
+        idx = int(target) - 1
+        if not state.recent_sessions:
+            try:
+                state.recent_sessions = state.client.list_sessions(page_size=20)
+            except (ApiError, AuthError) as exc:
+                state.console.print(f"[red]Error:[/red] {exc}")
+                return
+        if 0 <= idx < len(state.recent_sessions):
+            target = state.recent_sessions[idx].session_id
+        else:
+            state.console.print(f"[yellow]No session #{target}. Run /sessions first.[/yellow]")
+            return
+
+    try:
+        detail = state.client.get_session(target)
+    except (ApiError, AuthError) as exc:
+        state.console.print(f"[red]Failed to load session:[/red] {exc}")
+        return
+
+    state.session_name = detail.name
+    state.session_title = detail.display_name
+    state.console.print(
+        f"[green]Resumed[/green] [bold]{detail.display_name}[/bold] "
+        f"[dim]({detail.session_id}, {len(detail.turns)} turns)[/dim]"
+    )
+    for turn in detail.turns[-3:]:
+        if turn.user_text:
+            state.console.print(f"\n[bold blue]❯[/bold blue] {turn.user_text}")
+        if turn.assistant_text:
+            state.console.print(Markdown(turn.assistant_text))
+
+
+def _handle_slash_command(state: ChatState, line: str) -> bool:
+    """Handle a slash command. Returns False if the REPL should exit."""
+    parts = line.strip().split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    if cmd in ("/exit", "/quit", "/q"):
+        return False
+
+    if cmd == "/help":
+        _print_help(state.console)
+        return True
+
+    if cmd == "/clear":
+        state.console.clear()
+        _render_banner(state)
+        return True
+
+    if cmd == "/new":
+        state.session_name = None
+        state.session_title = ""
+        state.console.print("[green]Started a new conversation.[/green]")
+        return True
+
+    if cmd == "/model":
+        if not arg:
+            _print_models(state)
+            return True
+        matched = resolve_model(arg, state.models)
+        if not matched:
+            state.console.print(f"[yellow]Unknown model '{arg}'.[/yellow]")
+            _print_models(state)
+            return True
+        state.current_model = matched
+        state.console.print(
+            f"[green]Model switched to[/green] [bold]{matched.display_name}[/bold] "
+            f"[dim]({matched.slug})[/dim]"
+        )
+        return True
+
+    if cmd == "/effort":
+        if not arg:
+            _print_efforts(state)
+            return True
+        matched = resolve_effort(arg)
+        if not matched:
+            state.console.print(f"[yellow]Unknown effort level '{arg}'.[/yellow]")
+            _print_efforts(state)
+            return True
+        state.effort = matched
+        state.console.print(
+            f"[green]Thinking effort set to[/green] [bold]{matched.display_name}[/bold] "
+            f"[dim]({matched.description})[/dim]"
+        )
+        return True
+
+    if cmd == "/agent":
+        state.agent_mode = not state.agent_mode
+        if state.agent_mode:
+            state.console.print("[green]Agent mode on (read/write/bash tools enabled).[/green]")
+        else:
+            state.console.print("Agent mode off.")
+        return True
+
+    if cmd == "/max-steps":
+        if arg.isdigit() and int(arg) >= 1:
+            state.max_steps = int(arg)
+            state.console.print(f"Max steps set to {state.max_steps}.")
+        else:
+            state.console.print("[yellow]Usage: /max-steps <n>  (n >= 1)[/yellow]")
+        return True
+
+    if cmd == "/web":
+        state.web_search = not state.web_search
+        label = "[green]enabled[/green]" if state.web_search else "[yellow]disabled[/yellow]"
+        state.console.print(f"Google Web Search grounding {label}.")
+        return True
+
+    if cmd == "/thinking":
+        state.show_thinking = not state.show_thinking
+        label = "[green]full[/green]" if state.show_thinking else "[dim]compact[/dim]"
+        state.console.print(f"Thinking display set to {label}.")
+        return True
+
+    if cmd == "/sessions":
+        _print_sessions(state)
+        return True
+
+    if cmd == "/resume":
+        _resume_session(state, arg)
+        return True
+
+    if cmd == "/delete":
+        if not state.session_name:
+            state.console.print("[dim]No active session to delete.[/dim]")
+            return True
+        try:
+            state.client.delete_session(state.session_name)
+            state.console.print(f"[green]Deleted session[/green] [dim]{state.session_name}[/dim]")
+            state.session_name = None
+            state.session_title = ""
+        except (ApiError, AuthError) as exc:
+            state.console.print(f"[red]Failed to delete session:[/red] {exc}")
+        return True
+
+    if cmd == "/auth":
+        try:
+            with state.console.status("[cyan]Refreshing auth from Ardia…[/cyan]"):
+                auth_state = state.client.auth.refresh()
+                state.models = state.client.list_models()
+            state.console.print(
+                f"[green]Auth refreshed[/green] [dim](expires {auth_state.expiration_time})[/dim]"
+            )
+        except AuthError as exc:
+            state.console.print(f"[red]Auth refresh failed:[/red] {exc}")
+        return True
+
+    state.console.print(f"[yellow]Unknown command: {cmd}[/yellow] [dim](try /help)[/dim]")
+    return True
+
+
+def _stream_turn_interactive(state: ChatState, prompt: str) -> None:
+    if not state.session_name:
+        with state.console.status("[dim]Creating session…[/dim]"):
+            state.session_name = state.client.create_session()
+
+    start = time.monotonic()
+    thought_chunks: list[str] = []
+    answer_chunks: list[str] = []
+    citations: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    interrupted = False
+
+    def _build_renderable(done: bool = False):
+        blocks = []
+        thought_text = "".join(thought_chunks).strip()
+        answer_text = "".join(answer_chunks)
+
+        if not done:
+            if not answer_text:
+                headline = (
+                    _extract_thought_headline(thought_text) if thought_text else "Thinking…"
+                )
+                blocks.append(Spinner("dots", text=Text(f" {headline}", style="dim cyan")))
+            if state.show_thinking and thought_text:
+                blocks.append(
+                    Panel(
+                        Text(thought_text, style="dim"),
+                        title="[dim]Thinking[/dim]",
+                        border_style="dim",
+                        padding=(0, 1),
+                    )
+                )
+        else:
+            if state.show_thinking and thought_text:
+                blocks.append(
+                    Panel(
+                        Text(thought_text, style="dim"),
+                        title="[dim]Thinking[/dim]",
+                        border_style="dim",
+                        padding=(0, 1),
+                    )
+                )
+
+        if answer_text:
+            blocks.append(Markdown(answer_text))
+
+        if not blocks:
+            return Text("")
+        return Group(*blocks)
+
+    state.console.print()
+    try:
+        with Live(
+            _build_renderable(done=False),
+            console=state.console,
+            refresh_per_second=12,
+            vertical_overflow="visible",
+        ) as live:
+            for ev in state.client.stream_message(
+                prompt,
+                session_name=state.session_name,
+                model_id=state.current_model.model_id,
+                web_search=state.web_search,
+                effort=state.effort,
+            ):
+                if ev.kind == "session" and ev.session_name:
+                    state.session_name = ev.session_name
+                elif ev.kind == "thought":
+                    thought_chunks.append(ev.text)
+                    live.update(_build_renderable(done=False))
+                elif ev.kind == "text":
+                    answer_chunks.append(ev.text)
+                    live.update(_build_renderable(done=False))
+                elif ev.kind == "citation":
+                    if ev.url and ev.url not in seen_urls:
+                        seen_urls.add(ev.url)
+                        citations.append((ev.title or ev.url, ev.url))
+                elif ev.kind == "error":
+                    raise ApiError(ev.text)
+            live.update(_build_renderable(done=True))
+    except KeyboardInterrupt:
+        interrupted = True
+
+    elapsed = time.monotonic() - start
+
+    if citations:
+        state.console.print("\n[dim bold]Sources[/dim bold]")
+        for i, (title, url) in enumerate(citations[:8], start=1):
+            state.console.print(f"  [dim]{i}. {title} — {url}[/dim]")
+
+    if not answer_chunks and not interrupted:
+        state.console.print("[yellow](No text returned by Gemini Enterprise)[/yellow]")
+
+    effort_note = f" · effort: {state.effort.slug}" if state.effort.slug != "auto" else ""
+    status_note = " · interrupted" if interrupted else ""
+    state.console.print(
+        f"[dim]{state.current_model.display_name}{effort_note} · {elapsed:.1f}s{status_note}[/dim]\n"
+    )
+
+
+def _run_oneshot(
+    client: GeminiEnterpriseClient,
+    console: Console,
+    prompt: str,
+    *,
+    model: ModelOption,
+    effort: EffortOption,
+    session_name: str | None,
+    web_search: bool,
+    show_thinking: bool,
+    keep_session: bool,
+) -> int:
+    created_temp = False
+    active_session = session_name
+    if not active_session:
+        active_session = client.create_session()
+        created_temp = not keep_session
+
+    is_tty = sys.stdout.isatty()
+    try:
+        if is_tty:
+            state = ChatState(
+                client=client,
+                console=console,
+                current_model=model,
+                effort=effort,
+                session_name=active_session,
+                web_search=web_search,
+                show_thinking=show_thinking,
+            )
+            _stream_turn_interactive(state, prompt)
+        else:
+            for ev in client.stream_message(
+                prompt,
+                session_name=active_session,
+                model_id=model.model_id,
+                web_search=web_search,
+                effort=effort,
+            ):
+                if ev.kind == "thought" and show_thinking:
+                    sys.stderr.write(ev.text)
+                    sys.stderr.flush()
+                elif ev.kind == "text":
+                    sys.stdout.write(ev.text)
+                    sys.stdout.flush()
+                elif ev.kind == "error":
+                    raise ApiError(ev.text)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        return 0
+    finally:
+        if created_temp and active_session:
+            try:
+                client.delete_session(active_session)
+            except Exception:
+                pass
+
+
+def _make_approver() -> Callable[[ToolCall], bool]:
+    """Ask on the terminal before running write/bash; deny when there is no TTY."""
+
+    def approve(call: ToolCall) -> bool:
+        if not sys.stdin.isatty():
+            return False
+        if call.name == "bash":
+            summary = f"bash: {call.args.get('command', '')}"
+        else:
+            content = call.args.get("content", "")
+            size = len(content.encode("utf-8")) if isinstance(content, str) else 0
+            summary = f"write {call.args.get('path', '')} ({size} bytes)"
+        sys.stderr.write(summary + "\n")
+        sys.stderr.write("Allow? [y/N] ")
+        sys.stderr.flush()
+        try:
+            answer = input()
+        except (EOFError, KeyboardInterrupt):
+            sys.stderr.write("\n")
+            return False
+        return answer.strip().lower().startswith("y")
+
+    return approve
+
+
+def _make_agent_renderer(console: Console, interactive: bool) -> Callable[[StreamEvent], None]:
+    def render(ev: StreamEvent) -> None:
+        if interactive:
+            prefix = "→ " if ev.kind == "agent_tool" else ""
+            console.print(Text(prefix + ev.text, style="dim"))
+        else:
+            label = ev.kind.removeprefix("agent_")
+            sys.stderr.write(f"[{label}] {ev.text}\n")
+            sys.stderr.flush()
+
+    return render
+
+
+def _stream_agent_turn(state: ChatState, prompt: str) -> None:
+    if not state.session_name:
+        with state.console.status("[dim]Creating session…[/dim]"):
+            state.session_name = state.client.create_session()
+
+    config = AgentConfig(
+        cwd=os.getcwd(),
+        max_steps=state.max_steps,
+        auto_approve=False,
+        web_search=state.web_search,
+        model_id=state.current_model.model_id,
+        effort=state.effort,
+    )
+    start = time.monotonic()
+    state.console.print()
+    try:
+        result = run_agent_turn(
+            state.client,
+            prompt,
+            config=config,
+            session_name=state.session_name,
+            approve=_make_approver(),
+            on_event=_make_agent_renderer(state.console, interactive=True),
+        )
+    except KeyboardInterrupt:
+        state.console.print("[dim]Agent turn interrupted.[/dim]\n")
+        return
+    if result.final_text.strip():
+        state.console.print(Markdown(result.final_text))
+    elapsed = time.monotonic() - start
+    state.console.print(
+        f"[dim]{state.current_model.display_name} · agent · {result.steps} steps · "
+        f"{len(result.tool_calls)} tool calls · {elapsed:.1f}s[/dim]\n"
+    )
+
+
+def _run_agent_oneshot(
+    client: GeminiEnterpriseClient,
+    console: Console,
+    prompt: str,
+    *,
+    config: AgentConfig,
+    session_name: str | None,
+    keep_session: bool,
+) -> int:
+    created_temp = False
+    active_session = session_name
+    if not active_session:
+        active_session = client.create_session()
+        created_temp = not keep_session
+
+    is_tty = sys.stdout.isatty()
+    try:
+        result = run_agent_turn(
+            client,
+            prompt,
+            config=config,
+            session_name=active_session,
+            approve=_make_approver(),
+            on_event=_make_agent_renderer(console, interactive=is_tty),
+        )
+        if is_tty:
+            console.print(Markdown(result.final_text))
+        else:
+            sys.stdout.write(result.final_text + "\n")
+            sys.stdout.flush()
+        return 0
+    finally:
+        if created_temp and active_session:
+            try:
+                client.delete_session(active_session)
+            except Exception:
+                pass
+
+
+def _make_key_bindings() -> KeyBindings:
+    kb = KeyBindings()
+
+    @kb.add("escape", "enter")
+    def _insert_newline(event) -> None:
+        event.current_buffer.insert_text("\n")
+
+    @kb.add("enter")
+    def _submit(event) -> None:
+        buf = event.current_buffer
+        if buf.complete_state and buf.complete_state.current_completion:
+            buf.apply_completion(buf.complete_state.current_completion)
+        else:
+            buf.validate_and_handle()
+
+    return kb
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ge",
+        description="Claude Code-style CLI for Gemini Enterprise via AiPass / Ardia.",
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="?",
+        help="Optional prompt for one-shot mode (omit to start interactive chat).",
+    )
+    parser.add_argument(
+        "-p",
+        "--prompt",
+        dest="prompt_flag",
+        help="Run a single prompt non-interactively and exit.",
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        default="",
+        help="Model ID or alias (e.g. neon, hydrogen, carbon, argon, 3.8-flash, 3.5-flash, 3.1-pro, auto).",
+    )
+    parser.add_argument(
+        "-e",
+        "--effort",
+        default="",
+        help="Thinking effort level (auto, off, minimal, low, medium, high).",
+    )
+    parser.add_argument(
+        "-s",
+        "--session",
+        default=None,
+        help="Resume an existing Gemini Enterprise session ID.",
+    )
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        help="Disable Google Web Search grounding.",
+    )
+    parser.add_argument(
+        "--show-thinking",
+        action="store_true",
+        help="Display Gemini's full thinking trace.",
+    )
+    parser.add_argument(
+        "--keep-session",
+        action="store_true",
+        help="Keep the server session after a one-shot query instead of deleting it.",
+    )
+    parser.add_argument(
+        "--refresh-auth",
+        action="store_true",
+        help="Force-refresh auth credentials from Ardia before starting.",
+    )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List available Gemini Enterprise models and exit.",
+    )
+    parser.add_argument(
+        "--agent",
+        action="store_true",
+        help="Agent mode: let Gemini use local read/write/bash tools.",
+    )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Agent mode: run write and bash without confirmation.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=12,
+        help="Agent mode: maximum model turns per task (default 12).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    console = Console()
+
+    if args.agent and args.max_steps < 1:
+        console.print("[red]Error:[/red] --max-steps must be >= 1")
+        return 2
+
+    auth_manager = AuthManager(cache_path=AUTH_CACHE_FILE)
+    try:
+        with GeminiEnterpriseClient(auth_manager=auth_manager) as client:
+            if args.refresh_auth:
+                client.auth.refresh()
+            else:
+                client.auth.get_state()
+
+            models = client.list_models()
+            selected_model = models[0]
+            if args.model:
+                resolved = resolve_model(args.model, models)
+                if not resolved:
+                    console.print(f"[red]Unknown model:[/red] {args.model}")
+                    console.print(
+                        "[dim]Available:[/dim] " + ", ".join(m.slug for m in models)
+                    )
+                    return 2
+                selected_model = resolved
+
+            selected_effort = EFFORT_LEVELS[0]
+            if args.effort:
+                resolved_effort = resolve_effort(args.effort)
+                if not resolved_effort:
+                    console.print(f"[red]Unknown effort level:[/red] {args.effort}")
+                    console.print(
+                        "[dim]Available:[/dim] "
+                        + ", ".join(opt.slug for opt in EFFORT_LEVELS)
+                    )
+                    return 2
+                selected_effort = resolved_effort
+
+            if args.list_models:
+                tmp_state = ChatState(
+                    client=client,
+                    console=console,
+                    models=models,
+                    current_model=selected_model,
+                )
+                _print_models(tmp_state)
+                return 0
+
+            # Build one-shot prompt from positional/-p and optional piped stdin
+            prompt_text = args.prompt_flag or args.prompt or ""
+            stdin_text = ""
+            if not sys.stdin.isatty():
+                stdin_text = sys.stdin.read().strip()
+
+            if prompt_text or stdin_text:
+                combined = (
+                    f"{prompt_text}\n\n{stdin_text}".strip()
+                    if (prompt_text and stdin_text)
+                    else (prompt_text or stdin_text)
+                )
+                session_full_name = None
+                if args.session:
+                    detail = client.get_session(args.session)
+                    session_full_name = detail.name
+                if args.agent:
+                    agent_config = AgentConfig(
+                        cwd=os.getcwd(),
+                        max_steps=args.max_steps,
+                        auto_approve=args.yes,
+                        web_search=not args.no_web,
+                        model_id=selected_model.model_id,
+                        effort=selected_effort,
+                    )
+                    return _run_agent_oneshot(
+                        client,
+                        console,
+                        combined,
+                        config=agent_config,
+                        session_name=session_full_name,
+                        keep_session=args.keep_session,
+                    )
+                return _run_oneshot(
+                    client,
+                    console,
+                    combined,
+                    model=selected_model,
+                    effort=selected_effort,
+                    session_name=session_full_name,
+                    web_search=not args.no_web,
+                    show_thinking=args.show_thinking,
+                    keep_session=args.keep_session,
+                )
+
+            # Interactive REPL
+            state = ChatState(
+                client=client,
+                console=console,
+                models=models,
+                current_model=selected_model,
+                effort=selected_effort,
+                web_search=not args.no_web,
+                show_thinking=args.show_thinking,
+            )
+
+            if args.session:
+                _resume_session(state, args.session)
+
+            _render_banner(state)
+
+            HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            prompt_session: PromptSession[str] = PromptSession(
+                history=FileHistory(str(HISTORY_FILE)),
+                completer=SlashCompleter(lambda: state.models),
+                complete_while_typing=True,
+                key_bindings=_make_key_bindings(),
+                multiline=True,
+            )
+
+            while True:
+                try:
+                    user_input = prompt_session.prompt(
+                        HTML("<ansibrightcyan><b>❯ </b></ansibrightcyan>"),
+                        prompt_continuation=HTML("<ansibrightblack>· </ansibrightblack>"),
+                    )
+                except KeyboardInterrupt:
+                    console.print("[dim]Press Ctrl+D or type /exit to quit.[/dim]")
+                    continue
+                except EOFError:
+                    console.print("[dim]Bye![/dim]")
+                    return 0
+
+                text = user_input.strip()
+                if not text:
+                    continue
+
+                if text.startswith("/"):
+                    if not _handle_slash_command(state, text):
+                        console.print("[dim]Bye![/dim]")
+                        return 0
+                    continue
+
+                try:
+                    if state.agent_mode:
+                        _stream_agent_turn(state, text)
+                    else:
+                        _stream_turn_interactive(state, text)
+                except (ApiError, AuthError, AgentError) as exc:
+                    console.print(f"[red]Error:[/red] {exc}\n")
+
+    except (AuthError, ApiError, AgentError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

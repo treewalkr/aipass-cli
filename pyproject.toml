@@ -1,0 +1,30 @@
+[project]
+name = "aipass-cli"
+version = "0.1.0"
+description = "Claude Code-style interactive CLI for chatting with Gemini Enterprise via AiPass / Ardia"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "prompt-toolkit>=3.0.48",
+    "rich>=13.9.0",
+]
+
+[project.scripts]
+ge = "aipass_cli.cli:main"
+gemini-enterprise = "aipass_cli.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aipass_cli"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
