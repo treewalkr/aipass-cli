@@ -194,3 +194,29 @@ def test_resolve_reasoning_effort():
     assert resolve_reasoning_effort("medium", auto).slug == "medium"
     assert resolve_reasoning_effort(None, auto) is auto
     assert resolve_reasoning_effort("weird", auto) is auto
+
+
+def test_session_cache_persists_and_expires(tmp_path):
+    path = tmp_path / "sessions.json"
+    cache = SessionCache(path=path)
+    cache.put("k1", "s1")
+    cache.put("k2", "s2")
+    assert cache.take("k1") == "s1"
+    assert path.stat().st_mode & 0o777 == 0o600
+
+    reloaded = SessionCache(path=path)
+    assert reloaded.take("k1") is None and reloaded.take("k2") == "s2"
+
+    SessionCache(path=path).put("k3", "s3")
+    evicted = []
+    SessionCache(path=path, max_age=-1, on_evict=evicted.append)
+    assert evicted == ["s3"]
+    assert SessionCache(path=path).take("k3") is None
+
+
+def test_session_cache_ignores_corrupt_file(tmp_path):
+    path = tmp_path / "sessions.json"
+    path.write_text("{nope")
+    cache = SessionCache(path=path)
+    cache.put("k", "s")
+    assert SessionCache(path=path).take("k") == "s"

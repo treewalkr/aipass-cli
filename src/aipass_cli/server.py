@@ -58,6 +58,7 @@ from .usage import UsageStore, configured_fallback, fallback_chain, is_quota_exh
 
 DEFAULT_PORT = 8787
 CATALOG_FILE = DEFAULT_CACHE_DIR / "models-catalog.json"
+SESSION_FILE = DEFAULT_CACHE_DIR / "sessions.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 
@@ -144,6 +145,10 @@ class BridgeConfig:
     repair_attempts: int = 1
     keep_sessions: bool = False
     max_cached_sessions: int = 64
+    # Save the session map here so a restarted server continues conversations (None: memory only).
+    session_file: Path | None = None
+    # A saved session unused this long is deleted at the next start.
+    session_max_age: float = 24 * 3600
     # Model ids tried in order when the requested model's daily quota runs out.
     fallback: tuple[str, ...] = ()
 
@@ -163,7 +168,10 @@ class Bridge:
         self.config = config or BridgeConfig()
         self.transcript = transcript
         self._deleter = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ge-delete")
-        self.sessions = SessionCache(self.config.max_cached_sessions, on_evict=self._discard)
+        self.sessions = SessionCache(
+            self.config.max_cached_sessions, on_evict=self._discard,
+            path=self.config.session_file, max_age=self.config.session_max_age,
+        )
         self._log_lock = threading.Lock()
 
     # housekeeping
@@ -184,8 +192,10 @@ class Bridge:
         self._deleter.submit(delete)
 
     def close(self) -> None:
-        for s in self.sessions.drain():
-            self._discard(s)
+        # Saved sessions outlive the process; only a memory-only map is cleaned up here.
+        if self.config.session_file is None:
+            for s in self.sessions.drain():
+                self._discard(s)
         self._deleter.shutdown(wait=True)
 
     def resolve_model(self, name: str) -> ModelOption:
@@ -289,7 +299,23 @@ class Bridge:
         ok = False
         try:
             streamer = NarrationStreamer()
-            raw, reasoning = self._stream_reply(prompt, session, chain, effort, emit, streamer, request_id)
+            try:
+                raw, reasoning = self._stream_reply(prompt, session, chain, effort, emit, streamer, request_id)
+            except UpstreamError as exc:
+                # A saved session can vanish (deleted in the web app, expired upstream):
+                # replay the whole conversation into a new one instead of failing.
+                if not (reused and exc.status == 404 and not streamer.emitted):
+                    raise
+                self.log("session_lost", request_id=request_id, session=session, error=exc.message)
+                self._discard(session)
+                try:
+                    session = self.client.create_session()
+                except Exception as exc2:
+                    raise map_error(exc2) from exc2
+                reused = False
+                prompt = render_full_prompt(req)
+                streamer = NarrationStreamer()
+                raw, reasoning = self._stream_reply(prompt, session, chain, effort, emit, streamer, request_id)
             parsed = parse_reply(raw, req.tools)
             narration, calls, errors = parsed.text, list(parsed.tool_calls), list(parsed.errors)
             rest = streamer.finish(narration)
@@ -666,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
     bridge = Bridge(
         client, models,
         BridgeConfig(default_effort=effort, web_search=args.web, keep_sessions=args.keep_sessions,
-                     fallback=fallback),
+                     fallback=fallback, session_file=SESSION_FILE),
         transcript=transcript,
     )
     state = ServerState(bridge, api_key=args.api_key, allow_any_host=not local,

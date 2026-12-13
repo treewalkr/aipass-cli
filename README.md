@@ -64,7 +64,7 @@ The background server starts by itself. Manage it with:
 scripts/serve.sh status | start | stop | restart | logs
 ```
 
-Run `scripts/serve.sh restart` after pulling new code. `scripts/install-pi.sh --uninstall` removes the pi extension.
+Run `scripts/serve.sh restart` after pulling new code. Conversations survive a restart or idle exit: the server remembers which Gemini chat holds each one (in `~/.cache/aipass-cli/sessions.json`) and deletes chats unused for 24 hours. `scripts/install-pi.sh --uninstall` removes the pi extension.
 
 ## Interactive commands
 

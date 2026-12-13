@@ -78,6 +78,7 @@ def serve():
         url = f"http://127.0.0.1:{httpd.server_address[1]}"
         return fake, url
 
+    start.servers = servers
     yield start
     for httpd, bridge in servers:
         httpd.shutdown()
@@ -329,3 +330,42 @@ def test_usage_route(serve, tmp_path):
     body = httpx.get(f"{url}/v1/usage").json()
     assert body["fallback"] == ["gemini-3.5-flash"]
     assert body["today"][0]["model"] == "gemini-4-neon" and body["today"][0]["exhausted"] is True
+
+
+def _tool_turn(call, result="print(1)"):
+    return [SYSTEM, USER,
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": call["id"], "type": "function",
+                 "function": {"name": "read", "arguments": call["arguments"]}}]},
+            {"role": "tool", "tool_call_id": call["id"], "content": result}]
+
+
+def _restart(serve, tmp_path, first_script, second_script):
+    """Run one turn on a server with a saved session map, stop it, start a new one."""
+    reply1 = '<tool_call name="read">{"path": "a.py"}</tool_call>'
+    fake1, url1 = serve([reply1, *first_script], session_file=tmp_path / "sessions.json")
+    call = _collect(_sse(chat(url1, [SYSTEM, USER])))["tool_calls"][0]
+    httpd, bridge = serve.servers.pop()
+    httpd.shutdown(); httpd.server_close(); bridge.close()
+    assert fake1.deleted == []  # a saved session outlives the server
+    fake2, url2 = serve(second_script, session_file=tmp_path / "sessions.json")
+    return fake2, url2, call
+
+
+def test_saved_session_survives_restart(serve, tmp_path):
+    fake, url, call = _restart(serve, tmp_path, [], ["It prints 1."])
+    out = _collect(_sse(chat(url, _tool_turn(call))))
+    assert out["text"] == "It prints 1."
+    assert fake.requests[0]["session"] == "sessions/1"  # created by the first server
+    assert fake.requests[0]["prompt"] == '<tool_result name="read">print(1)</tool_result>'
+    assert fake.created == []
+
+
+def test_vanished_saved_session_replays(serve, tmp_path, no_retry_sleep):
+    gone = ApiError('widgetStreamAssist failed (HTTP 404): Session "x" does not exist.', status_code=404)
+    fake, url, call = _restart(serve, tmp_path, [], [gone, "It prints 1."])
+    out = _collect(_sse(chat(url, _tool_turn(call))))
+    assert out["text"] == "It prints 1." and out["error"] is None
+    assert fake.requests[1]["session"] == "sessions/1" and fake.created == ["sessions/1"]
+    assert "# Conversation so far" in fake.requests[1]["prompt"]
+    assert no_retry_sleep == []

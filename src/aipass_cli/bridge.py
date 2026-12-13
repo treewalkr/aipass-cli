@@ -13,13 +13,17 @@ server-side session. This module:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import secrets
 import threading
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 from .agent import _scan_tool_calls, _strip_spans
@@ -455,35 +459,88 @@ class SessionCache:
     Each entry is used at most once (``take`` removes it): a retried or regenerated
     request with the same prefix replays into a fresh session instead of stacking a
     duplicate turn on the old one. Evicted sessions are passed to ``on_evict``.
+
+    With ``path`` the map is saved to disk after every change and loaded at start, so a
+    restarted server continues its conversations instead of replaying them. Entries
+    unused for ``max_age`` seconds are evicted at load.
     """
 
-    def __init__(self, max_entries: int = 64, on_evict: Callable[[str], None] | None = None) -> None:
-        self._entries: OrderedDict[str, str] = OrderedDict()
+    def __init__(
+        self,
+        max_entries: int = 64,
+        on_evict: Callable[[str], None] | None = None,
+        path: Path | None = None,
+        max_age: float = 24 * 3600,
+    ) -> None:
+        self._entries: OrderedDict[str, tuple[str, float]] = OrderedDict()  # key -> (session, last used)
         self._max = max_entries
         self._on_evict = on_evict
+        self._path = path
+        self._max_age = max_age
         self._lock = threading.Lock()
+        if path is not None:
+            self._load()
 
     def take(self, key: str) -> str | None:
         with self._lock:
-            return self._entries.pop(key, None)
+            entry = self._entries.pop(key, None)
+            if entry is not None:
+                self._save()
+        return entry[0] if entry else None
 
     def put(self, key: str, session: str) -> None:
         evicted: list[str] = []
         with self._lock:
-            self._entries[key] = session
+            self._entries[key] = (session, time.time())
             self._entries.move_to_end(key)
             while len(self._entries) > self._max:
-                _, old = self._entries.popitem(last=False)
+                _, (old, _) = self._entries.popitem(last=False)
                 evicted.append(old)
-        for s in evicted:
-            if self._on_evict:
-                self._on_evict(s)
+            self._save()
+        self._evict(evicted)
 
     def drain(self) -> list[str]:
         with self._lock:
-            sessions = list(self._entries.values())
+            sessions = [s for s, _ in self._entries.values()]
             self._entries.clear()
+            self._save()
         return sessions
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def _evict(self, sessions: list[str]) -> None:
+        if self._on_evict:
+            for s in sessions:
+                self._on_evict(s)
+
+    def _load(self) -> None:
+        assert self._path is not None
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+            rows = [(str(k), str(s), float(t)) for k, s, t in raw["entries"]]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        cutoff = time.time() - self._max_age
+        stale = [s for _, s, t in rows if t < cutoff]
+        for k, s, t in sorted((r for r in rows if r[2] >= cutoff), key=lambda r: r[2]):
+            self._entries[k] = (s, t)
+        while len(self._entries) > self._max:
+            stale.append(self._entries.popitem(last=False)[1][0])
+        if stale:
+            with self._lock:
+                self._save()
+            self._evict(stale)
+
+    def _save(self) -> None:
+        """Write the map atomically; caller holds the lock. Holds hashes, never prompt text."""
+        if self._path is None:
+            return
+        data = {"entries": [[k, s, t] for k, (s, t) in self._entries.items()]}
+        tmp = self._path.with_name(self._path.name + ".tmp")
+        with contextlib.suppress(OSError):
+            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, self._path)
