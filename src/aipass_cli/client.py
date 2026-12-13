@@ -80,7 +80,7 @@ class GeminiEnterpriseClient:
         # Counts every widgetStreamAssist request per model (None: don't count).
         self.usage = usage
         self._http = httpx.Client(
-            timeout=httpx.Timeout(connect=15.0, read=timeout, write=30.0, pool=15.0),
+            timeout=httpx.Timeout(connect=15.0, read=timeout, write=timeout, pool=15.0),
             follow_redirects=True,
         )
 

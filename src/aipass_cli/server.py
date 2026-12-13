@@ -591,6 +591,11 @@ def make_server(state: ServerState, host: str, port: int) -> ThreadingHTTPServer
     return _Server((host, port), handler)
 
 
+# Every Gemini Enterprise model accepted ~930k tokens (3.7M chars) and refused ~1.4M
+# when probed on 2026-12-14; 800k leaves room for denser code text and the reply.
+DEFAULT_CONTEXT_WINDOW = 800_000
+
+
 def write_catalog(models: list[ModelOption], context_window: int, max_tokens: int, path: Path = CATALOG_FILE) -> None:
     """Cache the model list so the pi extension can register models while the server is down."""
     with contextlib.suppress(OSError):
@@ -622,7 +627,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep-sessions", action="store_true", help="Do not delete server-side sessions.")
     p.add_argument("--idle-exit", type=float, default=0, metavar="SECONDS",
                    help="Exit after this many idle seconds (0 = never).")
-    p.add_argument("--context-window", type=int, default=200_000)
+    p.add_argument("--context-window", type=int, default=DEFAULT_CONTEXT_WINDOW,
+                   help="Context window reported to clients, in the bridge's chars/4 tokens "
+                   "(default: %(default)s).")
     p.add_argument("--max-tokens", type=int, default=65_536)
     p.add_argument("--no-transcript", action="store_true", help="Do not log requests to a JSONL transcript.")
     p.add_argument("--fallback", default=None, metavar="MODELS",
