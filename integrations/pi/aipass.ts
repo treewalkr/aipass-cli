@@ -216,12 +216,24 @@ export default async function aipass(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("aipass", {
-		description: "Show the aipass (Gemini Enterprise) bridge status",
+		description: "Show the aipass (Gemini Enterprise) bridge status, today's usage and fallback",
 		handler: async (_args, ctx) => {
 			try {
 				const res = await fetch(`${BASE_URL}/health`, { headers: authHeaders(), signal: AbortSignal.timeout(2000) });
 				const body = (await res.json()) as Record<string, unknown>;
-				ctx.ui.notify(`aipass bridge at ${BASE_URL}: ${JSON.stringify(body)}`, "info");
+				let usage = "";
+				try {
+					const u = await fetch(`${BASE_URL}/v1/usage`, { headers: authHeaders(), signal: AbortSignal.timeout(2000) });
+					const data = (await u.json()) as {
+						today?: { model: string; requests: number; exhausted: boolean }[];
+						fallback?: string[];
+					};
+					const rows = (data.today ?? []).map((r) => `${r.model} ${r.requests}${r.exhausted ? " (quota used up)" : ""}`);
+					usage = `\ntoday: ${rows.join(", ") || "no requests"}\nfallback: ${(data.fallback ?? []).join(" → ") || "off"}`;
+				} catch {
+					// older ge-serve without /v1/usage
+				}
+				ctx.ui.notify(`aipass bridge at ${BASE_URL}: ${JSON.stringify(body)}${usage}`, "info");
 			} catch {
 				ctx.ui.notify(`aipass bridge not running at ${BASE_URL} (it starts on the next request); log: ${SERVER_LOG}`, "warning");
 			}

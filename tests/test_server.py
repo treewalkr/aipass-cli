@@ -318,3 +318,14 @@ def test_quota_message_is_clean_for_pi():
     err = map_error(raw)
     assert err.status == 429
     assert err.message == "Gemini Enterprise quota exceeded: You've reached your daily usage limit for this feature."
+
+
+def test_usage_route(serve, tmp_path):
+    from aipass_cli.usage import UsageStore
+
+    fake, url = serve(["hi"], fallback=("gemini-3.5-flash",))
+    fake.usage = UsageStore(tmp_path / "u.json")
+    fake.usage.record("gemini-4-neon", "quota")
+    body = httpx.get(f"{url}/v1/usage").json()
+    assert body["fallback"] == ["gemini-3.5-flash"]
+    assert body["today"][0]["model"] == "gemini-4-neon" and body["today"][0]["exhausted"] is True

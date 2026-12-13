@@ -24,6 +24,14 @@ def isolated_transcripts(tmp_path, monkeypatch):
     return path
 
 
+@pytest.fixture(autouse=True)
+def isolated_usage(tmp_path, monkeypatch):
+    """Keep every test away from the real ~/.cache/aipass-cli/usage.json."""
+    path = tmp_path / "usage.json"
+    monkeypatch.setattr("aipass_cli.usage.USAGE_FILE", path)
+    return path
+
+
 class _FakeAuth:
     def get_state(self):
         return None
@@ -44,8 +52,9 @@ def fake_client_factory():
         class FakeClient:
             instances: list["FakeClient"] = []
 
-            def __init__(self, auth_manager=None) -> None:
+            def __init__(self, auth_manager=None, usage=None) -> None:
                 self.auth = _FakeAuth()
+                self.usage = usage
                 self.prompts: list[str] = []
                 self.calls: list[dict] = []
                 self.deleted: list[str] = []

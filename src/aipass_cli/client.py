@@ -18,6 +18,7 @@ from .models import (
     parse_models_from_widget_config,
 )
 from .stream_parser import JsonArrayStreamParser, StreamEvent, extract_events
+from .usage import UsageStore, is_quota_exhausted
 
 API_CLIENT_HEADER = "gemini-enterprise-classic/1.0.0"
 
@@ -73,8 +74,11 @@ class GeminiEnterpriseClient:
         self,
         auth_manager: AuthManager | None = None,
         timeout: float = 300.0,
+        usage: UsageStore | None = None,
     ) -> None:
         self.auth = auth_manager or AuthManager()
+        # Counts every widgetStreamAssist request per model (None: don't count).
+        self.usage = usage
         self._http = httpx.Client(
             timeout=httpx.Timeout(connect=15.0, read=timeout, write=30.0, pool=15.0),
             follow_redirects=True,
@@ -327,10 +331,15 @@ class GeminiEnterpriseClient:
 
             if resp.status_code >= 400:
                 resp.read()
-                raise ApiError(
+                err = ApiError(
                     _format_http_error("widgetStreamAssist", resp),
                     status_code=resp.status_code,
                 )
+                if self.usage is not None and resp.status_code != 401:
+                    self.usage.record(model_id, "quota" if is_quota_exhausted(err) else "error")
+                raise err
+            if self.usage is not None:
+                self.usage.record(model_id, "ok")
 
             parser = JsonArrayStreamParser()
             for text_chunk in resp.iter_text():

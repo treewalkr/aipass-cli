@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import agent as agent_mod
-from .agent import _RetryableError, _is_retryable, is_quota_exhausted
+from .agent import _RetryableError, _is_retryable
 from .auth import AUTH_CACHE_FILE, DEFAULT_CACHE_DIR, AuthError, AuthManager, LockedAuth
 from .bridge import (
     BridgeError,
@@ -53,6 +53,8 @@ from .bridge import (
 from .client import ApiError, GeminiEnterpriseClient
 from .models import EFFORT_LEVELS, EffortOption, ModelOption, resolve_effort, resolve_model
 from .transcript import TRANSCRIPT_DIR, Transcript
+from .settings import SETTINGS_FILE, load_settings
+from .usage import UsageStore, configured_fallback, fallback_chain, is_quota_exhausted, model_key
 
 DEFAULT_PORT = 8787
 CATALOG_FILE = DEFAULT_CACHE_DIR / "models-catalog.json"
@@ -128,6 +130,7 @@ class Completion:
     completion_tokens: int
     session_reused: bool
     dropped_calls: list[str] = field(default_factory=list)
+    model: str = ""  # the model that answered (differs from the request after a fallback)
 
 
 Emit = Callable[[str, str], None]  # (kind: "text" | "reasoning", text)
@@ -141,6 +144,8 @@ class BridgeConfig:
     repair_attempts: int = 1
     keep_sessions: bool = False
     max_cached_sessions: int = 64
+    # Model ids tried in order when the requested model's daily quota runs out.
+    fallback: tuple[str, ...] = ()
 
 
 class Bridge:
@@ -195,9 +200,10 @@ class Bridge:
     # one upstream reply, with retries before anything is emitted
 
     def _stream_reply(
-        self, prompt: str, session: str, model: ModelOption, effort: EffortOption,
+        self, prompt: str, session: str, chain: list[str], effort: EffortOption,
         emit: Emit, streamer: NarrationStreamer, request_id: str,
     ) -> tuple[str, str]:
+        """``chain[0]`` is the model to use; a quota error moves on to the next one."""
         delays = list(self.config.retry_delays)
         attempt = 0
         while True:
@@ -210,7 +216,7 @@ class Bridge:
             emitted_any = False
             try:
                 stream = self.client.stream_message(
-                    prompt, session_name=session, model_id=model.model_id,
+                    prompt, session_name=session, model_id=chain[0],
                     web_search=self.config.web_search, effort=effort,
                 )
                 with contextlib.closing(stream) if hasattr(stream, "close") else contextlib.nullcontext():
@@ -235,6 +241,14 @@ class Bridge:
             except ClientGone:
                 raise
             except Exception as exc:
+                nothing_sent = not emitted_any and len(streamer.emitted) == emitted_before
+                if is_quota_exhausted(exc) and len(chain) > 1 and nothing_sent:
+                    self.log("model_fallback", request_id=request_id, from_model=model_key(chain[0]),
+                             to_model=model_key(chain[1]), error=str(exc))
+                    print(f"[ge-serve] {model_key(chain[0])} out of quota; falling back to "
+                          f"{model_key(chain[1])}", file=sys.stderr, flush=True)
+                    chain.pop(0)
+                    continue
                 retry_ok = _is_retryable(exc) and not emitted_any and len(streamer.emitted) == emitted_before
                 if not retry_ok or not delays:
                     raise map_error(exc) from exc
@@ -263,14 +277,19 @@ class Bridge:
                 raise map_error(exc) from exc
             prompt = render_full_prompt(req)
 
-        self.log("request", request_id=request_id, model=model.slug, effort=effort.slug,
+        chain = fallback_chain(model.model_id, self.config.fallback, getattr(self.client, "usage", None))
+        if chain[0] != model.model_id:
+            self.log("model_fallback", request_id=request_id, from_model=model.slug,
+                     to_model=model_key(chain[0]), error="quota used up earlier")
+
+        self.log("request", request_id=request_id, model=model.slug, upstream_model=model_key(chain[0]), effort=effort.slug,
                  messages=len(req.messages), tools=len(req.tools), session=session,
                  session_reused=reused, prompt=prompt)
 
         ok = False
         try:
             streamer = NarrationStreamer()
-            raw, reasoning = self._stream_reply(prompt, session, model, effort, emit, streamer, request_id)
+            raw, reasoning = self._stream_reply(prompt, session, chain, effort, emit, streamer, request_id)
             parsed = parse_reply(raw, req.tools)
             narration, calls, errors = parsed.text, list(parsed.tool_calls), list(parsed.errors)
             rest = streamer.finish(narration)
@@ -285,7 +304,7 @@ class Bridge:
                 self.log("repair", request_id=request_id, errors=errors)
                 fix_streamer = NarrationStreamer()
                 fix_raw, fix_reasoning = self._stream_reply(
-                    repair_prompt(errors), session, model, effort, emit, fix_streamer, request_id
+                    repair_prompt(errors), session, chain, effort, emit, fix_streamer, request_id
                 )
                 fixed = parse_reply(fix_raw, req.tools)
                 rest = fix_streamer.finish(fixed.text)
@@ -312,12 +331,13 @@ class Bridge:
                 completion_tokens=max(1, completion_chars // 4),
                 session_reused=reused,
                 dropped_calls=errors,
+                model=model_key(chain[0]),
             )
             # Remember where this conversation now lives, keyed by its new prefix.
             reply = Message("assistant", text, tool_calls=calls)
             self.sessions.put(fingerprint(req.system, req.tools, req.messages + [reply]), session)
             ok = True
-            self.log("reply", request_id=request_id, raw=raw, text=text,
+            self.log("reply", request_id=request_id, model=model_key(chain[0]), raw=raw, text=text,
                      tool_calls=[{"name": c["name"], "arguments": c["arguments"]} for c in calls],
                      dropped=errors, repairs=attempts,
                      elapsed_s=round(time.monotonic() - started, 3))
@@ -449,6 +469,11 @@ class Handler(BaseHTTPRequestHandler):
             })
         if path in ("/v1/models", "/models"):
             return self._json(200, self.state.models_payload())
+        if path in ("/v1/usage", "/usage"):
+            usage = getattr(self.state.bridge.client, "usage", None)
+            payload = usage.snapshot() if usage is not None else {"today": [], "history": []}
+            payload["fallback"] = [model_key(m) for m in self.state.bridge.config.fallback]
+            return self._json(200, payload)
         self._error(UpstreamError(404, "not_found", f"no route for GET {path}"))
 
     def do_POST(self) -> None:  # noqa: N802
@@ -600,6 +625,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--context-window", type=int, default=200_000)
     p.add_argument("--max-tokens", type=int, default=65_536)
     p.add_argument("--no-transcript", action="store_true", help="Do not log requests to a JSONL transcript.")
+    p.add_argument("--fallback", default=None, metavar="MODELS",
+                   help="Comma-separated models to try when a model's daily quota runs out "
+                   "(default: settings.json \"fallback\", else neon,3.5-flash; \"\" disables).")
     return p
 
 
@@ -615,7 +643,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     auth = LockedAuth(AuthManager(cache_path=AUTH_CACHE_FILE))
-    client = GeminiEnterpriseClient(auth_manager=auth)  # type: ignore[arg-type]
+    client = GeminiEnterpriseClient(auth_manager=auth, usage=UsageStore())  # type: ignore[arg-type]
     try:
         auth.get_state()
     except AuthError as exc:
@@ -623,11 +651,15 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     models = client.list_models()
     write_catalog(models, args.context_window, args.max_tokens)
+    fallback, unknown = configured_fallback(load_settings(SETTINGS_FILE), args.fallback, models)
+    if unknown:
+        print(f"warning: unknown fallback model(s) ignored: {', '.join(unknown)}", file=sys.stderr)
 
     transcript = None if args.no_transcript else Transcript.create(TRANSCRIPT_DIR)
     bridge = Bridge(
         client, models,
-        BridgeConfig(default_effort=effort, web_search=args.web, keep_sessions=args.keep_sessions),
+        BridgeConfig(default_effort=effort, web_search=args.web, keep_sessions=args.keep_sessions,
+                     fallback=fallback),
         transcript=transcript,
     )
     state = ServerState(bridge, api_key=args.api_key, allow_any_host=not local,
@@ -655,7 +687,8 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         f"ge-serve listening on http://{args.host}:{args.port}/v1 · {len(models)} models · "
-        f"effort {effort.slug} · web {'on' if args.web else 'off'}"
+        f"effort {effort.slug} · web {'on' if args.web else 'off'} · "
+        f"fallback {', '.join(model_key(m) for m in fallback) or 'off'}"
         + (f" · log {transcript.path}" if transcript else ""),
         file=sys.stderr, flush=True,
     )

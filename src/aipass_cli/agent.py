@@ -24,6 +24,7 @@ from .client import ApiError
 from .models import EffortOption
 from .policy import Policy, secret_reason
 from .stream_parser import StreamEvent
+from .usage import fallback_chain, is_quota_exhausted, model_key
 
 if TYPE_CHECKING:
     from .client import GeminiEnterpriseClient
@@ -116,6 +117,8 @@ class AgentConfig:
     bash_allow: tuple[str, ...] = ()
     # "Always" answers, shared across the turns of one interactive session.
     session_allow: set[str] = field(default_factory=set)
+    # Model ids to switch to, in order, when the current model's daily quota runs out.
+    fallback: tuple[str, ...] = ()
 
 
 @dataclass
@@ -124,6 +127,7 @@ class AgentRunResult:
     final_text: str
     tool_calls: list[ToolCall] = field(default_factory=list)
     stop_reason: str = "done"  # "done" | "max_steps" | "loop"
+    model_id: str = ""  # the model that gave the final reply (differs after a fallback)
 
 
 _sleep = time.sleep  # patched in tests
@@ -131,14 +135,6 @@ _sleep = time.sleep  # patched in tests
 
 class _RetryableError(Exception):
     """A model request failure worth retrying (server skip, 429/5xx, network)."""
-
-
-_QUOTA_RE = re.compile(r"daily (usage )?limit|quota", re.IGNORECASE)
-
-
-def is_quota_exhausted(exc: Exception) -> bool:
-    """A 429 for a used-up daily quota: retrying within the task can never succeed."""
-    return isinstance(exc, ApiError) and exc.status_code == 429 and bool(_QUOTA_RE.search(str(exc)))
 
 
 def _is_retryable(exc: Exception) -> bool:
@@ -610,8 +606,10 @@ def run_agent_turn(
     )
 
     def finish(result: AgentRunResult) -> AgentRunResult:
+        result.model_id = current
         log(
             "task_end",
+            model_id=current,
             steps=result.steps,
             stop_reason=result.stop_reason,
             tool_calls=len(result.tool_calls),
@@ -625,7 +623,16 @@ def run_agent_turn(
     epoch = 0
     strikes = 0
 
+    # Quota fallback: models still to try, current first; known-exhausted ones last.
+    chain = fallback_chain(config.model_id, config.fallback, getattr(client, "usage", None))
+    current = chain.pop(0)
+    if current != config.model_id:
+        log("model_fallback", step=0, from_model=model_key(config.model_id),
+            to_model=model_key(current), error="quota used up earlier")
+        emit("agent_fallback", f"{model_key(config.model_id)} is out of quota; using {model_key(current)}")
+
     def request_reply(msg: str) -> str:
+        nonlocal current
         delays = list(config.retry_delays)
         attempt = 0
         while True:
@@ -635,7 +642,7 @@ def run_agent_turn(
                 for ev in client.stream_message(
                     msg,
                     session_name=session_name,
-                    model_id=config.model_id,
+                    model_id=current,
                     web_search=config.web_search,
                     effort=config.effort,
                 ):
@@ -645,6 +652,13 @@ def run_agent_turn(
                         raise _RetryableError(ev.text)
                 return "".join(chunks)
             except Exception as exc:
+                if is_quota_exhausted(exc) and chain:
+                    nxt = chain.pop(0)
+                    log("model_fallback", step=step, from_model=model_key(current),
+                        to_model=model_key(nxt), error=str(exc))
+                    emit("agent_fallback", f"{model_key(current)} is out of quota; switching to {model_key(nxt)}")
+                    current = nxt
+                    continue
                 if not _is_retryable(exc):
                     raise
                 error = str(exc) or type(exc).__name__

@@ -21,6 +21,18 @@ uv run ge --list-models
 
 Your last `/model` and `/effort` choices are remembered.
 
+## Quota
+
+Each model has its own daily limit. When a model runs out, `ge` (and pi) switch to the next model in the fallback list, `neon` then `3.5-flash` by default.
+
+```bash
+uv run ge --usage                          # today's requests per model
+uv run ge --fallback "3.8-flash,auto"      # use a different fallback list
+uv run ge --fallback ""                    # no fallback
+```
+
+In chat, `/usage` shows the same table and `/fallback neon,3.5-flash` saves a new list. In pi, `/aipass` shows today's usage.
+
 ## Agent mode
 
 Agent mode is on by default: Gemini can read, search and edit files and run commands in the current directory. Edits and commands ask for your approval first.
@@ -65,6 +77,8 @@ Run `scripts/serve.sh restart` after pulling new code. `scripts/install-pi.sh --
 | `/read-only` | Toggle read-only agent mode |
 | `/allow [prefix]` | List commands that run without asking, or add one |
 | `/disallow <prefix>` | Remove a saved command |
+| `/usage` | Show today's requests per model |
+| `/fallback [models\|off]` | Show or set the models to use when quota runs out |
 | `/web` | Toggle web search |
 | `/thinking` | Show or hide the thinking trace |
 | `/new` | Start a fresh conversation |

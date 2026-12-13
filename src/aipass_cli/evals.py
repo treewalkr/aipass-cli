@@ -42,6 +42,7 @@ from .auth import AUTH_CACHE_FILE, AuthError, AuthManager, LockedAuth
 from .client import ApiError, GeminiEnterpriseClient
 from .models import EFFORT_LEVELS, EffortOption, ModelOption, resolve_effort, resolve_model
 from .transcript import Transcript, read_transcript
+from .usage import UsageStore
 
 DEFAULT_TASKS_DIR = Path("evals/tasks")
 DEFAULT_RESULTS_DIR = Path("evals/results")
@@ -494,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.out or DEFAULT_RESULTS_DIR / datetime.now().strftime("%Y%m%d-%H%M%S")
     auth = LockedAuth(AuthManager(cache_path=AUTH_CACHE_FILE))
     try:
-        with GeminiEnterpriseClient(auth_manager=auth) as client:  # type: ignore[arg-type]
+        with GeminiEnterpriseClient(auth_manager=auth, usage=UsageStore()) as client:  # type: ignore[arg-type]
             catalog = client.list_models()
             models: list[ModelOption] = []
             for query in args.model or [catalog[0].slug]:

@@ -41,6 +41,14 @@ from .policy import SAFE_COMMANDS
 from .settings import SETTINGS_FILE, load_settings, save_settings
 from .stream_parser import StreamEvent
 from .transcript import TRANSCRIPT_DIR, Transcript
+from .usage import (
+    UsageStore,
+    configured_fallback,
+    fallback_chain,
+    format_age,
+    is_quota_exhausted,
+    model_key,
+)
 
 HISTORY_FILE = DEFAULT_CACHE_DIR / "history"
 
@@ -57,6 +65,8 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/read-only", "Toggle read-only agent mode (no edit/write/bash)"),
     ("/allow", "List command allow rules, or save one (e.g. /allow uv run pytest)"),
     ("/disallow", "Remove a saved command allow rule"),
+    ("/usage", "Show today's requests per model and quota state"),
+    ("/fallback", "Show or set models to use when quota runs out (e.g. /fallback neon,3.5-flash)"),
     ("/web", "Toggle Google Web Search grounding on/off"),
     ("/thinking", "Toggle full thinking output on/off"),
     ("/auth", "Refresh authentication from Ardia"),
@@ -129,6 +139,8 @@ class ChatState:
     bash_allow: list[str] = field(default_factory=list)
     # "Always" answers given this session: exact bash commands, or "edit"/"write".
     session_allow: set[str] = field(default_factory=set)
+    # Model ids tried in order when the current model's daily quota runs out.
+    fallback: tuple[str, ...] = ()
 
 
 def _extract_thought_headline(thought_text: str) -> str:
@@ -193,6 +205,71 @@ def _print_models(state: ChatState) -> None:
         table.add_row(str(idx), f"{marker}{m.display_name}", m.slug, m.description)
     state.console.print(table)
     state.console.print("[dim]Use /model <number|id|name> to switch.[/dim]")
+
+
+def _model_name(models: list[ModelOption], model_id: str) -> str:
+    return next((m.display_name for m in models if m.model_id == model_id), model_key(model_id))
+
+
+def _print_usage(console: Console, usage: UsageStore | None, fallback: tuple[str, ...]) -> None:
+    if usage is None:
+        console.print("[dim]Usage counting is off.[/dim]")
+        return
+    rows = usage.day()
+    if not rows:
+        console.print("[dim]No requests today.[/dim]")
+    else:
+        table = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
+        table.add_column("Model (today)", style="bold")
+        table.add_column("Requests", justify="right")
+        table.add_column("Errors", justify="right", style="dim")
+        table.add_column("Quota", style="dim")
+        for r in rows:
+            if r.exhausted:
+                quota = f"[red]used up {format_age(r.quota_hit_at)}[/red]"
+            elif r.quota_errors:
+                quota = "hit earlier, answering again"
+            else:
+                quota = ""
+            table.add_row(r.model, str(r.requests), str(r.errors + r.quota_errors) if (r.errors or r.quota_errors) else "", quota)
+        console.print(table)
+    week = usage.history(7)
+    totals = [sum(m.values()) for _, m in week]
+    if any(totals[:-1]):
+        console.print("[dim]Last 7 days: " + " · ".join(f"{d[5:]} {t}" for (d, _), t in zip(week, totals)) + "[/dim]")
+    console.print(
+        "[dim]Fallback: " + (" → ".join(model_key(m) for m in fallback) or "off")
+        + f" · a used-up model is skipped for {usage.cooldown_s / 60:.0f} min[/dim]"
+    )
+
+
+def _fallback_stream(
+    client: GeminiEnterpriseClient,
+    prompt: str,
+    *,
+    model_id: str,
+    fallback: tuple[str, ...],
+    on_switch: Callable[[str, str], None],
+    **kwargs,
+) -> Iterable[StreamEvent]:
+    """``client.stream_message`` that moves down the fallback chain on a quota error."""
+    chain = fallback_chain(model_id, fallback, getattr(client, "usage", None))
+    current = chain.pop(0)
+    if current != model_id:
+        on_switch(model_id, current)
+    while True:
+        started = False
+        try:
+            for ev in client.stream_message(prompt, model_id=current, **kwargs):
+                started = True
+                yield ev
+            return
+        except ApiError as exc:
+            if started or not chain or not is_quota_exhausted(exc):
+                raise
+            nxt = chain.pop(0)
+            on_switch(current, nxt)
+            current = nxt
 
 
 def _print_efforts(state: ChatState) -> None:
@@ -372,6 +449,25 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             state.console.print(f"[yellow]No saved rule {rule!r}. /allow lists them.[/yellow]")
         return True
 
+    if cmd == "/usage":
+        _print_usage(state.console, getattr(state.client, "usage", None), state.fallback)
+        return True
+
+    if cmd == "/fallback":
+        if arg:
+            value = "" if arg.lower() in ("off", "none") else arg
+            ids, unknown = configured_fallback({}, value, state.models)
+            if unknown:
+                state.console.print(f"[yellow]Unknown model(s): {', '.join(unknown)}[/yellow]")
+                return True
+            state.fallback = ids
+            save_settings(SETTINGS_FILE, fallback=[model_key(m) for m in ids])
+        state.console.print(
+            "Fallback when quota runs out: "
+            + (" → ".join(model_key(m) for m in state.fallback) or "off")
+        )
+        return True
+
     if cmd == "/max-steps":
         if arg.isdigit() and int(arg) >= 1:
             state.max_steps = int(arg)
@@ -427,6 +523,15 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
 
     state.console.print(f"[yellow]Unknown command: {cmd}[/yellow] [dim](try /help)[/dim]")
     return True
+
+
+def _switch_model(state: ChatState, old: str, new: str) -> None:
+    """Quota fallback in the REPL: keep using the fallback model for the rest of the session."""
+    state.console.print(
+        Text(f"↻ {_model_name(state.models, old)} is out of quota; switched to "
+             f"{_model_name(state.models, new)} (/model to change)", style="yellow")
+    )
+    state.current_model = next((m for m in state.models if m.model_id == new), ModelOption(new, new))
 
 
 def _stream_turn_interactive(state: ChatState, prompt: str) -> None:
@@ -487,10 +592,13 @@ def _stream_turn_interactive(state: ChatState, prompt: str) -> None:
             refresh_per_second=12,
             vertical_overflow="visible",
         ) as live:
-            for ev in state.client.stream_message(
+            for ev in _fallback_stream(
+                state.client,
                 prompt,
-                session_name=state.session_name,
                 model_id=state.current_model.model_id,
+                fallback=state.fallback,
+                on_switch=lambda old, new: _switch_model(state, old, new),
+                session_name=state.session_name,
                 web_search=state.web_search,
                 effort=state.effort,
             ):
@@ -540,6 +648,7 @@ def _run_oneshot(
     web_search: bool,
     show_thinking: bool,
     keep_session: bool,
+    fallback: tuple[str, ...] = (),
 ) -> int:
     created_temp = False
     active_session = session_name
@@ -558,13 +667,21 @@ def _run_oneshot(
                 session_name=active_session,
                 web_search=web_search,
                 show_thinking=show_thinking,
+                fallback=fallback,
             )
             _stream_turn_interactive(state, prompt)
         else:
-            for ev in client.stream_message(
+            def note_switch(old: str, new: str) -> None:
+                sys.stderr.write(f"[fallback] {model_key(old)} is out of quota; using {model_key(new)}\n")
+                sys.stderr.flush()
+
+            for ev in _fallback_stream(
+                client,
                 prompt,
-                session_name=active_session,
                 model_id=model.model_id,
+                fallback=fallback,
+                on_switch=note_switch,
+                session_name=active_session,
                 web_search=web_search,
                 effort=effort,
             ):
@@ -634,7 +751,7 @@ def _make_approver() -> Callable[[ToolCall, str], bool | str]:
 def _make_agent_renderer(console: Console, interactive: bool) -> Callable[[StreamEvent], None]:
     def render(ev: StreamEvent) -> None:
         if interactive:
-            if ev.kind == "agent_retry":
+            if ev.kind in ("agent_retry", "agent_fallback"):
                 console.print(Text("↻ " + ev.text, style="yellow"))
                 return
             prefix = "→ " if ev.kind == "agent_tool" else ""
@@ -673,6 +790,7 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
         read_only=state.read_only,
         bash_allow=tuple(state.bash_allow),
         session_allow=state.session_allow,
+        fallback=state.fallback,
     )
     start = time.monotonic()
     transcript = _new_transcript(state.save_transcripts)
@@ -693,6 +811,11 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
     finally:
         if transcript is not None:
             transcript.close()
+    if result.model_id != state.current_model.model_id:
+        # Quota fallback happened: stay on the model that worked for the rest of the session.
+        state.current_model = next(
+            (m for m in state.models if m.model_id == result.model_id), ModelOption(result.model_id, result.model_id)
+        )
     if result.final_text.strip():
         state.console.print(Markdown(result.final_text))
     elapsed = time.monotonic() - start
@@ -762,6 +885,7 @@ TOOLBAR_STYLE = Style.from_dict(
         "tb.dim": "ansibrightblack",
         "tb.on": "ansigreen",
         "tb.effort": "ansicyan",
+        "tb.quota": "ansired",
     }
 )
 
@@ -778,8 +902,17 @@ def _toolbar_text(state: ChatState, width: int) -> FormattedText:
         (web_style, "on" if state.web_search else "off"),
     ]
     effort_style = "class:tb.dim" if state.effort.slug == "auto" else "class:tb.effort"
+    usage = getattr(state.client, "usage", None)
+    count = []
+    if usage is not None:
+        mid = state.current_model.model_id
+        if usage.is_exhausted(mid):
+            count = [("class:tb.quota", "quota used up"), ("class:tb.dim", " · ")]
+        else:
+            count = [("class:tb.dim", f"{usage.requests_today(mid)} today · ")]
     right = [
         ("class:tb.dim", f"{state.current_model.display_name} · "),
+        *count,
         (effort_style, f"◐ {state.effort.slug}"),
         ("class:tb.dim", " · /effort"),
     ]
@@ -910,6 +1043,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Agent mode: maximum model turns per task (default 12).",
     )
     parser.add_argument(
+        "--fallback",
+        default=None,
+        metavar="MODELS",
+        help="Comma-separated models to switch to when the model's daily quota runs out "
+        '(default: saved /fallback, else neon,3.5-flash; "" disables).',
+    )
+    parser.add_argument(
+        "--usage",
+        action="store_true",
+        help="Show today's requests per model and quota state, then exit.",
+    )
+    parser.add_argument(
         "--no-transcript",
         action="store_true",
         help="Agent mode: don't save a JSONL transcript of each task "
@@ -929,7 +1074,11 @@ def main(argv: list[str] | None = None) -> int:
 
     auth_manager = AuthManager(cache_path=AUTH_CACHE_FILE)
     try:
-        with GeminiEnterpriseClient(auth_manager=auth_manager) as client:
+        with GeminiEnterpriseClient(auth_manager=auth_manager, usage=UsageStore()) as client:
+            if args.usage:
+                _print_usage(console, client.usage, configured_fallback(
+                    load_settings(SETTINGS_FILE), args.fallback, DEFAULT_MODELS)[0])
+                return 0
             if args.refresh_auth:
                 client.auth.refresh()
             else:
@@ -964,6 +1113,10 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     return 2
                 selected_effort = resolved_effort
+
+            fallback, unknown = configured_fallback(saved, args.fallback, models)
+            if unknown:
+                console.print(f"[yellow]Unknown fallback model(s) ignored:[/yellow] {', '.join(unknown)}")
 
             if args.list_models:
                 tmp_state = ChatState(
@@ -1001,6 +1154,7 @@ def main(argv: list[str] | None = None) -> int:
                         effort=selected_effort,
                         read_only=args.read_only,
                         bash_allow=tuple(_saved_bash_allow(saved)),
+                        fallback=fallback,
                     )
                     return _run_agent_oneshot(
                         client,
@@ -1021,6 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
                     web_search=not args.no_web,
                     show_thinking=args.show_thinking,
                     keep_session=args.keep_session,
+                    fallback=fallback,
                 )
 
             # Interactive REPL
@@ -1036,6 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
                 save_transcripts=not args.no_transcript,
                 read_only=args.read_only,
                 bash_allow=_saved_bash_allow(saved),
+                fallback=fallback,
             )
 
             if args.session:
