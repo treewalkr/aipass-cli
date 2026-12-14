@@ -782,7 +782,11 @@ def main(argv: list[str] | None = None) -> int:
     def stop(*_: Any) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()
 
-    signal.signal(signal.SIGTERM, stop)
+    def on_sigterm(*_: Any) -> None:
+        print("ge-serve stopping: SIGTERM", file=sys.stderr, flush=True)
+        stop()
+
+    signal.signal(signal.SIGTERM, on_sigterm)
     if args.idle_exit > 0:
         def watch_idle() -> None:
             while True:
@@ -790,6 +794,8 @@ def main(argv: list[str] | None = None) -> int:
                 with state.lock:
                     idle = state.in_flight == 0 and time.monotonic() - state.last_activity > args.idle_exit
                 if idle:
+                    print(f"ge-serve stopping: idle for {args.idle_exit:g}s (restarts on next use)",
+                          file=sys.stderr, flush=True)
                     stop()
                     return
         threading.Thread(target=watch_idle, daemon=True).start()
