@@ -73,3 +73,27 @@ def test_mint_jwt_expired_raises():
     assert not state.is_valid()
     with pytest.raises(AuthError):
         state.mint_jwt()
+
+
+def test_refresh_reads_from_temp_copy_when_tab_asleep(monkeypatch, tmp_path):
+    from aipass_cli import auth
+
+    url = "https://vertexaisearch.cloud.google.com/u/0/home/cid/abc"
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=25.0):
+        calls.append(args)
+        if args[3:4] == ["tab"]:
+            raise auth.AuthError("Ardia command failed: ✗ tab is open in Ardia but its page isn't loaded (tab_asleep)")
+        return ""
+
+    fetches = iter([{"error": "unused"}, {"error": "signed out"}])
+    monkeypatch.setattr(auth, "_run_ardia", fake_run)
+    monkeypatch.setattr(auth, "_list_ardia_tabs", lambda: [{"id": "t1", "url": url}])
+    monkeypatch.setattr(auth, "_fetch_xsrf_from_selected_tab", lambda session: next(fetches))
+    import pytest
+
+    with pytest.raises(auth.AuthError, match="unused"):
+        auth.AuthManager(cache_path=tmp_path / "a.json").refresh()
+    assert ["browse", "--session", auth.ARDIA_SESSION_NAME, "open", url] in calls
+    assert calls[-1][3:] == ["close"]

@@ -171,6 +171,11 @@ def _run_ardia(args: list[str], timeout: float = 25.0) -> str:
     return proc.stdout
 
 
+def _is_tab_asleep(exc: AuthError) -> bool:
+    text = str(exc)
+    return "tab_asleep" in text or "isn't loaded" in text
+
+
 def _list_ardia_tabs() -> list[dict[str, Any]]:
     raw = _run_ardia(["call", "tabs.list", "--json"])
     data = json.loads(raw)
@@ -266,7 +271,19 @@ class AuthManager:
         opened_temp_tab = False
         try:
             if ge_tab is not None:
-                _run_ardia(["browse", "--session", ARDIA_SESSION_NAME, "tab", ge_tab["id"]])
+                try:
+                    _run_ardia(["browse", "--session", ARDIA_SESSION_NAME, "tab", ge_tab["id"]])
+                    result = _fetch_xsrf_from_selected_tab(ARDIA_SESSION_NAME)
+                except AuthError as exc:
+                    if not _is_tab_asleep(exc):
+                        raise
+                    # Ardia keeps background tabs unloaded; read from a temporary copy instead.
+                    _run_ardia(
+                        ["browse", "--session", ARDIA_SESSION_NAME, "open", ge_tab["url"]],
+                        timeout=30.0,
+                    )
+                    opened_temp_tab = True
+                    result = _fetch_xsrf_from_selected_tab(ARDIA_SESSION_NAME)
             else:
                 cached = self._state or self.load_cached()
                 if cached and cached.home_url:
@@ -281,8 +298,7 @@ class AuthManager:
                         "Open AiPass (https://de.aipass.net/chat) in Ardia and click "
                         "'ใช้งาน Gemini Enterprise', then try again."
                     )
-
-            result = _fetch_xsrf_from_selected_tab(ARDIA_SESSION_NAME)
+                result = _fetch_xsrf_from_selected_tab(ARDIA_SESSION_NAME)
         finally:
             if opened_temp_tab:
                 try:
