@@ -705,8 +705,8 @@ def write_catalog(models: list[ModelOption], context_window: int, max_tokens: in
 # --- CLI ------------------------------------------------------------------------
 
 # A reply silent this long is treated as stalled and retried. Upstream stalls of 5+ minutes
-# were seen with several requests in flight; a healthy stream sends thinking or text far sooner.
-DEFAULT_STALL_TIMEOUT = 120.0
+# were seen with several requests in flight; healthy replies went quiet for up to ~80s.
+DEFAULT_STALL_TIMEOUT = 180.0
 
 
 def _build_parser() -> argparse.ArgumentParser:

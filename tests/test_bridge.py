@@ -327,3 +327,21 @@ def test_preamble_asks_for_small_replies():
     from aipass_cli.bridge import BRIDGE_PREAMBLE
 
     assert "20,000 characters" in BRIDGE_PREAMBLE and "placeholder" in BRIDGE_PREAMBLE
+
+
+def test_lone_backslash_and_raw_newline_parsed_without_repair():
+    from aipass_cli.bridge import parse_reply
+
+    raw = ('<tool_call name="bash">{"command": "grep -E \'\\d+\\.\\s\' a.txt"}</tool_call>'
+           '<tool_call name="write">{"path": "a", "content": "line1\nline2\\n\\\\d"}</tool_call>')
+    p = parse_reply(raw, [])
+    assert p.errors == []
+    assert p.tool_calls[0]["arguments"] == {"command": "grep -E '\\d+\\.\\s' a.txt"}
+    assert p.tool_calls[1]["arguments"] == {"path": "a", "content": "line1\nline2\n\\d"}
+
+
+def test_unfixable_json_still_reported():
+    from aipass_cli.bridge import parse_reply
+
+    p = parse_reply('<tool_call name="bash">{"command": "echo "hi""}</tool_call>', [])
+    assert p.tool_calls == [] and "Invalid JSON" in p.errors[0]

@@ -62,6 +62,21 @@ _OPEN_TAG_RE = re.compile(r'<tool_call\s+name="([^"]+)"\s*>')
 _CLOSE_TAG = "</tool_call>"
 _FENCE_RE = re.compile(r"^[ \t]*```.*?^[ \t]*```[ \t]*$", re.DOTALL | re.MULTILINE)
 _JSON = json.JSONDecoder()
+_LENIENT_JSON = json.JSONDecoder(strict=False)  # allows raw newlines/tabs inside strings
+_ESCAPE_RE = re.compile(r"\\(.)", re.S)
+_VALID_ESCAPES = set('"\\/bfnrtu')
+
+
+def _lenient_args(body: str) -> Any:
+    """Parse tool arguments with the slips models make: a lone backslash such as ``\\d`` in a
+    command (meant literally) and raw control characters inside strings. None if still invalid."""
+    fixed = _ESCAPE_RE.sub(
+        lambda m: m.group(0) if m.group(1) in _VALID_ESCAPES else "\\\\" + m.group(1), body)
+    try:
+        return _LENIENT_JSON.decode(fixed.strip())
+    except json.JSONDecodeError:
+        return None
+
 
 TOOL_NAMES = ("read", "edit", "write", "grep", "glob", "bash")
 NEEDS_APPROVAL = ("edit", "write", "bash")
@@ -185,6 +200,11 @@ def _scan_tool_calls(text: str) -> list[tuple[ToolCall, int, int]]:
             if close == -1:
                 found.append((ToolCall("parse_error", {}, "Unclosed <tool_call> tag"), m.start(), len(text)))
                 break
+            lenient = _lenient_args(text[idx:close])
+            if isinstance(lenient, dict):
+                found.append((ToolCall(name, lenient), m.start(), close + len(_CLOSE_TAG)))
+                pos = close + len(_CLOSE_TAG)
+                continue
             error = f"Invalid JSON in tool_call: {exc.msg}"
             found.append((ToolCall(name, {}, error), m.start(), close + len(_CLOSE_TAG)))
             pos = close + len(_CLOSE_TAG)
