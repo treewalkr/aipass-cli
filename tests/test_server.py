@@ -397,3 +397,66 @@ def test_t3_delegate_preferred_in_prompt(serve):
                json={"model": "auto", "messages": [{"role": "user", "content": "go"}], "tools": tools})
     prompt = fake.requests[0]["prompt"]
     assert "- mcp__t3-code__delegate_task:" in prompt and "- subagent:" not in prompt
+
+
+def test_stall_after_thinking_is_retried(serve, no_retry_sleep):
+    # Upstream went silent after streaming some thinking: retry, since no answer text was sent.
+    stalled = [StreamEvent(kind="thought", text="planning"), httpx.ReadTimeout("The read operation timed out")]
+    fake, url = serve([stalled, "ok"])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert out["text"] == "ok" and out["error"] is None
+    assert no_retry_sleep == [2.0]
+    assert fake.requests[0]["session"] == fake.requests[1]["session"]
+
+
+def test_t3_child_gets_trimmed_tools(serve):
+    extra = ("subagent", "mcp__t3-code__delegate_task", "mcp__t3-code__t3_project_update",
+             "mcp__t3-code__preview_open", "mcp__t3-code__send_to_user")
+    tools = TOOLS + [
+        {"type": "function", "function": {"name": n, "description": n, "parameters": {"type": "object"}}}
+        for n in extra
+    ]
+    child = {"role": "user", "content": '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n\nWrite ch 1.'}
+    fake, url = serve(["ok", "ok"])
+    for msg in (child, {"role": "user", "content": "go"}):
+        httpx.post(f"{url}/v1/chat/completions", json={"model": "auto", "messages": [msg], "tools": tools})
+    child_prompt, parent_prompt = fake.requests[0]["prompt"], fake.requests[1]["prompt"]
+    for gone in ("subagent", "mcp__t3-code__delegate_task", "mcp__t3-code__t3_project_update"):
+        assert f"- {gone}:" not in child_prompt
+    for kept in ("read", "mcp__t3-code__preview_open", "mcp__t3-code__send_to_user"):
+        assert f"- {kept}:" in child_prompt
+    assert "Subagents: start every subagent" not in child_prompt  # no delegate note without the tool
+    assert "- mcp__t3-code__delegate_task:" in parent_prompt and "- mcp__t3-code__t3_project_update:" in parent_prompt
+
+
+def test_child_trim_can_be_disabled(serve):
+    tools = TOOLS + [{"type": "function", "function": {"name": "mcp__t3-code__t3_project_update",
+                                                       "description": "x", "parameters": {"type": "object"}}}]
+    child = {"role": "user", "content": '[T3 Code: the agent in T3 thread "abc" sent this message, not the user.]\n\nhi'}
+    fake, url = serve(["ok"], trim_child_tools=False)
+    httpx.post(f"{url}/v1/chat/completions", json={"model": "auto", "messages": [child], "tools": tools})
+    assert "- mcp__t3-code__t3_project_update:" in fake.requests[0]["prompt"]
+
+
+def test_cut_off_tool_call_is_continued(serve):
+    fake, url = serve(['Writing it.<tool_call name="read">{"path": "a.', 'py"}</tool_call>'])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert [json.loads(c["arguments"]) for c in out["tool_calls"].values()] == [{"path": "a.py"}]
+    assert out["text"] == "Writing it."
+    assert len(fake.requests) == 2 and fake.requests[1]["session"] == fake.requests[0]["session"]
+    assert "cut off" in fake.requests[1]["prompt"] and '{"path": "a.' in fake.requests[1]["prompt"]
+
+
+def test_restarted_call_replaces_cut_one(serve):
+    fake, url = serve(['<tool_call name="read">{"path": "a.', '<tool_call name="read">{"path": "b.py"}</tool_call>'])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert [json.loads(c["arguments"]) for c in out["tool_calls"].values()] == [{"path": "b.py"}]
+
+
+def test_continuation_gives_up_then_repairs(serve):
+    cut = '<tool_call name="read">{"path": "a'
+    fake, url = serve([cut, "b", "c", "d", '<tool_call name="read">{"path": "z.py"}</tool_call>'])
+    out = _collect(_sse(chat(url, [SYSTEM, USER])))
+    assert len(fake.requests) == 5  # reply, 3 continuations, 1 repair
+    assert "could not be used" in fake.requests[4]["prompt"]
+    assert [json.loads(c["arguments"]) for c in out["tool_calls"].values()] == [{"path": "z.py"}]

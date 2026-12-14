@@ -42,6 +42,10 @@ from .bridge import (
     SessionCache,
     estimate_tokens,
     prefer_t3_delegate,
+    trim_child_tools,
+    continue_prompt,
+    cut_off_call,
+    join_continuation,
     fingerprint,
     parse_reply,
     parse_request,
@@ -59,6 +63,8 @@ from .settings import SETTINGS_FILE, load_settings
 from .usage import UsageStore, configured_fallback, fallback_chain, is_quota_exhausted, model_key
 
 DEFAULT_PORT = 8787
+# Log a reply whose longest silence between chunks reached this, to tune --stall-timeout.
+SLOW_GAP_S = 30.0
 CATALOG_FILE = DEFAULT_CACHE_DIR / "models-catalog.json"
 SESSION_FILE = DEFAULT_CACHE_DIR / "sessions.json"
 MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -145,6 +151,8 @@ class BridgeConfig:
     web_search: bool = False
     retry_delays: tuple[float, ...] = (2.0, 5.0, 15.0)
     repair_attempts: int = 1
+    # Times to ask the model to continue a reply cut off inside a tool call.
+    continue_attempts: int = 3
     keep_sessions: bool = False
     max_cached_sessions: int = 64
     # Save the session map here so a restarted server continues conversations (None: memory only).
@@ -155,6 +163,8 @@ class BridgeConfig:
     fallback: tuple[str, ...] = ()
     # In T3 Code, hide pi's subagent tools so subagents become visible T3 child threads.
     t3_delegate: bool = True
+    # T3 delegated children get no orchestration/admin tools (see bridge.trim_child_tools).
+    trim_child_tools: bool = True
 
 
 class Bridge:
@@ -230,6 +240,8 @@ class Bridge:
             streamer.blocked = False
             emitted_before = len(streamer.emitted)
             emitted_any = False
+            last = time.monotonic()
+            max_gap = 0.0
             try:
                 stream = self.client.stream_message(
                     prompt, session_name=session, model_id=chain[0],
@@ -237,6 +249,8 @@ class Bridge:
                 )
                 with contextlib.closing(stream) if hasattr(stream, "close") else contextlib.nullcontext():
                     for ev in stream:
+                        now = time.monotonic()
+                        max_gap, last = max(max_gap, now - last), now
                         if ev.kind == "thought" and ev.text:
                             thoughts.append(ev.text)
                             emit("reasoning", ev.text)
@@ -253,6 +267,8 @@ class Bridge:
                     raise _RetryableError("empty reply from Gemini Enterprise")
                 if not raw:
                     raise _RetryableError("reply contained only thinking, no answer")
+                if max_gap >= SLOW_GAP_S:
+                    self.log("stream_gap", request_id=request_id, max_gap_s=round(max_gap, 1))
                 return "".join(raw), "".join(thoughts)
             except ClientGone:
                 raise
@@ -265,7 +281,8 @@ class Bridge:
                           f"{model_key(chain[1])}", file=sys.stderr, flush=True)
                     chain.pop(0)
                     continue
-                retry_ok = _is_retryable(exc) and not emitted_any and len(streamer.emitted) == emitted_before
+                # Thinking already streamed is fine to repeat; answer text is not.
+                retry_ok = _is_retryable(exc) and len(streamer.emitted) == emitted_before
                 if not retry_ok or not delays:
                     raise map_error(exc) from exc
                 delay = delays.pop(0)
@@ -273,8 +290,33 @@ class Bridge:
                          error=str(exc), delay_s=delay)
                 agent_mod._sleep(delay)
 
+    def _continue_cut_off(
+        self, raw: str, session: str, chain: list[str], effort: EffortOption,
+        emit: Emit, request_id: str,
+    ) -> tuple[str, str]:
+        """Ask the model to finish a reply that stopped inside a tool call, instead of redoing it."""
+        reasoning = ""
+
+        def quiet(kind: str, text: str) -> None:
+            if kind == "reasoning":  # continuation text is inside a tool call: never narration
+                emit(kind, text)
+
+        for attempt in range(1, self.config.continue_attempts + 1):
+            start = cut_off_call(raw)
+            if start is None:
+                break
+            self.log("continue_cut_off", request_id=request_id, attempt=attempt,
+                     raw_chars=len(raw), tail=raw[-200:])
+            cont, thoughts = self._stream_reply(continue_prompt(raw), session, chain, effort,
+                                                quiet, NarrationStreamer(), request_id)
+            raw = join_continuation(raw, cont, start)
+            reasoning += thoughts
+        return raw, reasoning
+
     def complete(self, req: ChatRequest, emit: Emit, request_id: str = "") -> Completion:
         started = time.monotonic()
+        if self.config.trim_child_tools:
+            req = trim_child_tools(req)  # first: a child loses delegate_task, so gets no note
         if self.config.t3_delegate:
             req = prefer_t3_delegate(req)
         model = self.resolve_model(req.model)
@@ -329,6 +371,8 @@ class Bridge:
                 prompt = render_full_prompt(req)
                 streamer = NarrationStreamer()
                 raw, reasoning = self._stream_reply(prompt, session, chain, effort, emit, streamer, request_id)
+            raw, more_reasoning = self._continue_cut_off(raw, session, chain, effort, emit, request_id)
+            reasoning += more_reasoning
             parsed = parse_reply(raw, req.tools)
             cut = parsed.cut
             narration, calls, errors = parsed.text, list(parsed.tool_calls), list(parsed.errors)
@@ -341,7 +385,7 @@ class Bridge:
             attempts = 0
             while errors and attempts < self.config.repair_attempts:
                 attempts += 1
-                self.log("repair", request_id=request_id, errors=errors)
+                self.log("repair", request_id=request_id, errors=errors, raw_chars=len(raw))
                 fix_streamer = NarrationStreamer()
                 fix_raw, fix_reasoning = self._stream_reply(
                     repair_prompt(errors), session, chain, effort, emit, fix_streamer, request_id
@@ -660,6 +704,10 @@ def write_catalog(models: list[ModelOption], context_window: int, max_tokens: in
 
 # --- CLI ------------------------------------------------------------------------
 
+# A reply silent this long is treated as stalled and retried. Upstream stalls of 5+ minutes
+# were seen with several requests in flight; a healthy stream sends thinking or text far sooner.
+DEFAULT_STALL_TIMEOUT = 120.0
+
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ge-serve", description="OpenAI-compatible local server for Gemini Enterprise.")
@@ -680,6 +728,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fallback", default=None, metavar="MODELS",
                    help="Comma-separated models to try when a model's daily quota runs out "
                    "(default: settings.json \"fallback\", else neon,3.5-flash; \"\" disables).")
+    p.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, metavar="SECONDS",
+                   help="Retry a reply after this long with no data from Gemini (default: %(default)s).")
+    p.add_argument("--no-trim-child-tools", action="store_true",
+                   help="Give T3 delegated children every tool, including orchestration and admin ones.")
     p.add_argument("--no-t3-delegate", action="store_true",
                    help="Keep pi's own subagent tools in T3 Code instead of forcing T3 delegate_task.")
     return p
@@ -697,7 +749,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     auth = LockedAuth(AuthManager(cache_path=AUTH_CACHE_FILE))
-    client = GeminiEnterpriseClient(auth_manager=auth, usage=UsageStore())  # type: ignore[arg-type]
+    client = GeminiEnterpriseClient(auth_manager=auth, usage=UsageStore(),  # type: ignore[arg-type]
+                                    read_timeout=args.stall_timeout)
     try:
         auth.get_state()
     except AuthError as exc:
@@ -714,7 +767,8 @@ def main(argv: list[str] | None = None) -> int:
         client, models,
         BridgeConfig(default_effort=effort, web_search=args.web, keep_sessions=args.keep_sessions,
                      fallback=fallback, session_file=SESSION_FILE,
-                     t3_delegate=not args.no_t3_delegate),
+                     t3_delegate=not args.no_t3_delegate,
+                     trim_child_tools=not args.no_trim_child_tools),
         transcript=transcript,
     )
     state = ServerState(bridge, api_key=args.api_key, allow_any_host=not local,

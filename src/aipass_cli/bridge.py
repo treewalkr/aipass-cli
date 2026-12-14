@@ -44,6 +44,10 @@ Rules:
 runs them and answers with <tool_result> blocks. Never write <tool_result> yourself and \
 never guess a result.
 - When no tool is needed, reply normally with no tool_call tag.
+- Keep each reply under about 20,000 characters, tool arguments included: long replies \
+can fail or be cut off. To create a larger file, write a first part that ends with a \
+unique placeholder comment, then add the rest over later replies by replacing that \
+placeholder, one part per reply.
 - The client's instructions below come from the coding agent and take priority over \
 your usual assistant behaviour."""
 
@@ -131,6 +135,54 @@ T3_DELEGATE_NOTE = (
     "the child uses this same model. pi's own subagent tools are not available here, even if "
     "other instructions mention a native subagent tool."
 )
+
+
+# T3 Code opens a delegated child's first message with this line.
+T3_CHILD_MARKER = "[T3 Code: the agent in T3 thread "
+T3_TOOL_PREFIX = "mcp__t3-code__"
+# T3 tools a delegated child never needs: starting or steering other threads and agents,
+# and project, environment, server, theme, worktree and schedule admin. They are ~40% of a
+# child's tool text, resent whenever a child session starts. Preview, device, PR, issue,
+# html, secret and thread_read tools stay, since a task may ask for them.
+CHILD_HIDDEN_T3_TOOLS = frozenset({
+    "delegate_task", "task_status", "task_cancel", "orchestrator_capabilities", "create_threads",
+    "t3_queue", "write_pull_request_guides", "schedule_task", "list_scheduled_tasks",
+    "delete_scheduled_task", "run_scheduled_task_now", "t3_thread_launch", "t3_thread_send",
+    "t3_thread_send_attachments", "t3_thread_transfer", "t3_thread_group", "t3_thread_organize",
+    "t3_thread_handoff", "t3_thread_update", "t3_thread_configure", "t3_thread_interrupt",
+    "t3_thread_list", "t3_thread_search", "t3_thread_wait",
+})
+CHILD_HIDDEN_T3_PREFIXES = ("t3_project_", "t3_environment_", "t3_mcp_server", "t3_theme_",
+                            "t3_worktree_", "t3_workflow_")
+
+
+def is_t3_child(req: "ChatRequest") -> bool:
+    """True when the conversation is a T3 delegated child (its first user message says so)."""
+    first = next((m for m in req.messages if m.role == "user"), None)
+    return first is not None and T3_CHILD_MARKER in first.text
+
+
+def _child_hidden(name: str) -> bool:
+    if name in PI_SUBAGENT_TOOLS:
+        return True
+    if not name.startswith(T3_TOOL_PREFIX):
+        return False
+    short = name[len(T3_TOOL_PREFIX):]
+    return short in CHILD_HIDDEN_T3_TOOLS or short.startswith(CHILD_HIDDEN_T3_PREFIXES)
+
+
+def trim_child_tools(req: "ChatRequest") -> "ChatRequest":
+    """For a T3 delegated child, drop orchestration and admin tools it never uses.
+
+    Children do their task themselves, so they also lose pi's subagent tools and
+    delegate_task; that keeps work from spreading into threads the user didn't ask for.
+    """
+    if not is_t3_child(req):
+        return req
+    tools = [t for t in req.tools if not _child_hidden(t.name)]
+    if len(tools) == len(req.tools):
+        return req
+    return replace(req, tools=tools)
 
 
 def prefer_t3_delegate(req: "ChatRequest") -> "ChatRequest":
@@ -416,6 +468,36 @@ FABRICATION_NOTE = (
     "yourself. Those results were imagined and anything after them was discarded. The real "
     "results are below. Never write <tool_result> or </assistant>; stop after your tool calls.]"
 )
+
+
+def cut_off_call(raw: str) -> int | None:
+    """Where the unfinished tool call starts, when ``raw`` stops partway through one."""
+    text, _ = cut_fabricated_turn(raw)
+    scanned = _scan_tool_calls(text)
+    if scanned and scanned[-1][0].error == "Unclosed <tool_call> tag":
+        return scanned[-1][1]
+    return None
+
+
+CONTINUE_TAIL_CHARS = 300
+
+
+def continue_prompt(raw: str) -> str:
+    tail = raw[-CONTINUE_TAIL_CHARS:]
+    return (
+        "<tool_result name=\"client\" is_error=\"true\">Your previous reply was cut off "
+        "partway through a <tool_call>. It ended with:\n<<<\n" + tail + "\n>>>\n"
+        "Continue from exactly after the last character above. Output only the missing rest "
+        "of the reply, so that joining it to what you already wrote gives one complete, valid "
+        "reply. Do not repeat anything and add no other text.</tool_result>"
+    )
+
+
+def join_continuation(raw: str, cont: str, call_start: int) -> str:
+    """Attach a continuation; if the model restarted the call instead, replace the cut one."""
+    if cont.lstrip().startswith("<tool_call"):
+        return raw[:call_start] + cont.lstrip()
+    return raw + cont
 
 
 def repair_prompt(errors: list[str]) -> str:

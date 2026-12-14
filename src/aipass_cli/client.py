@@ -75,12 +75,14 @@ class GeminiEnterpriseClient:
         auth_manager: AuthManager | None = None,
         timeout: float = 300.0,
         usage: UsageStore | None = None,
+        read_timeout: float | None = None,
     ) -> None:
         self.auth = auth_manager or AuthManager()
         # Counts every widgetStreamAssist request per model (None: don't count).
         self.usage = usage
         self._http = httpx.Client(
-            timeout=httpx.Timeout(connect=15.0, read=timeout, write=timeout, pool=15.0),
+            # read_timeout: longest silence allowed between bytes of a reply (default: timeout).
+            timeout=httpx.Timeout(connect=15.0, read=read_timeout or timeout, write=timeout, pool=15.0),
             follow_redirects=True,
         )
 

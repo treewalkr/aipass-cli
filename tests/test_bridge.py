@@ -285,3 +285,45 @@ def test_t3_delegate_untouched_outside_t3():
     req = parse_request({"model": "auto", "messages": [{"role": "user", "content": "hi"}],
                          "tools": [_tool("read"), _tool("subagent")]})
     assert prefer_t3_delegate(req) is req
+
+
+def test_trim_child_tools_only_for_t3_children():
+    from aipass_cli.bridge import parse_request, trim_child_tools
+
+    tools = [_tool("read"), _tool("intercom"), _tool("mcp__t3-code__t3_thread_launch"),
+             _tool("mcp__t3-code__t3_environment_read"), _tool("mcp__t3-code__t3_thread_read"),
+             _tool("mcp__t3-code__html_render")]
+    child = parse_request({"model": "auto", "tools": tools, "messages": [
+        {"role": "user", "content": '[kanban board]\n\n[T3 Code: the agent in T3 thread "t1" sent this message, not the user.]\n\ndo it'}]})
+    out = trim_child_tools(child)
+    assert [t.name for t in out.tools] == ["read", "mcp__t3-code__t3_thread_read", "mcp__t3-code__html_render"]
+    assert trim_child_tools(out) is out  # stable across turns
+    top = parse_request({"model": "auto", "tools": tools, "messages": [{"role": "user", "content": "hi"}]})
+    assert trim_child_tools(top) is top
+
+
+def test_client_read_timeout_is_separate():
+    from aipass_cli.client import GeminiEnterpriseClient
+
+    c = GeminiEnterpriseClient(read_timeout=120.0)
+    assert c._http.timeout.read == 120.0 and c._http.timeout.write == 300.0
+    c.close()
+
+
+def test_cut_off_call_detection():
+    from aipass_cli.bridge import cut_off_call, join_continuation
+
+    assert cut_off_call('hi <tool_call name="w">{"a": "x"}</tool_call>') is None
+    assert cut_off_call("plain text") is None
+    raw = 'hi <tool_call name="w">{"a": "x"}</tool_call> <tool_call name="w">{"a": "lo'
+    start = cut_off_call(raw)
+    assert raw[start:].startswith('<tool_call name="w">{"a": "lo')
+    assert join_continuation(raw, 'ng"}</tool_call>', start).endswith('{"a": "long"}</tool_call>')
+    redo = join_continuation(raw, ' <tool_call name="w">{"a": "new"}</tool_call>', start)
+    assert redo.endswith('</tool_call> <tool_call name="w">{"a": "new"}</tool_call>') and "lo" not in redo[start:]
+
+
+def test_preamble_asks_for_small_replies():
+    from aipass_cli.bridge import BRIDGE_PREAMBLE
+
+    assert "20,000 characters" in BRIDGE_PREAMBLE and "placeholder" in BRIDGE_PREAMBLE
