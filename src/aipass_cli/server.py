@@ -45,6 +45,7 @@ from .bridge import (
     parse_reply,
     parse_request,
     render_full_prompt,
+    FABRICATION_NOTE,
     render_turn,
     repair_prompt,
     resolve_reasoning_effort,
@@ -173,6 +174,8 @@ class Bridge:
             path=self.config.session_file, max_age=self.config.session_max_age,
         )
         self._log_lock = threading.Lock()
+        # Sessions whose last reply was cut at an invented tool result: the next turn says so.
+        self._cut_sessions: set[str] = set()
 
     # housekeeping
 
@@ -280,6 +283,11 @@ class Bridge:
         if session is not None:
             reused = True
             prompt = render_turn(tail, req)
+            with self._log_lock:
+                was_cut = session in self._cut_sessions
+                self._cut_sessions.discard(session)
+            if was_cut:
+                prompt = f"{FABRICATION_NOTE}\n\n{prompt}"
         else:
             try:
                 session = self.client.create_session()
@@ -317,6 +325,7 @@ class Bridge:
                 streamer = NarrationStreamer()
                 raw, reasoning = self._stream_reply(prompt, session, chain, effort, emit, streamer, request_id)
             parsed = parse_reply(raw, req.tools)
+            cut = parsed.cut
             narration, calls, errors = parsed.text, list(parsed.tool_calls), list(parsed.errors)
             rest = streamer.finish(narration)
             if rest:
@@ -333,6 +342,7 @@ class Bridge:
                     repair_prompt(errors), session, chain, effort, emit, fix_streamer, request_id
                 )
                 fixed = parse_reply(fix_raw, req.tools)
+                cut = cut or fixed.cut
                 rest = fix_streamer.finish(fixed.text)
                 if rest:
                     emit("text", rest)
@@ -362,6 +372,10 @@ class Bridge:
             # Remember where this conversation now lives, keyed by its new prefix.
             reply = Message("assistant", text, tool_calls=calls)
             self.sessions.put(fingerprint(req.system, req.tools, req.messages + [reply]), session)
+            if cut:
+                self.log("fabricated_turn_cut", request_id=request_id)
+                with self._log_lock:
+                    self._cut_sessions.add(session)
             ok = True
             self.log("reply", request_id=request_id, model=model_key(chain[0]), raw=raw, text=text,
                      tool_calls=[{"name": c["name"], "arguments": c["arguments"]} for c in calls],

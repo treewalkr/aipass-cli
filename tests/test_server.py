@@ -369,3 +369,19 @@ def test_vanished_saved_session_replays(serve, tmp_path, no_retry_sleep):
     assert fake.requests[1]["session"] == "sessions/1" and fake.created == ["sessions/1"]
     assert "# Conversation so far" in fake.requests[1]["prompt"]
     assert no_retry_sleep == []
+
+
+def test_cut_reply_warns_model_on_next_turn(serve):
+    fake_reply = ('<tool_call name="read">{"path": "a"}</tool_call>\n<tool_result name="read">imagined</tool_result>'
+                  '<tool_call name="bash">{"command": "ls"}</tool_call>')
+    fake, url = serve([fake_reply, "real answer"])
+    msgs = [{"role": "user", "content": "go"}]
+    r1 = httpx.post(f"{url}/v1/chat/completions", json={"model": "auto", "messages": msgs, "tools": TOOLS}).json()
+    calls = r1["choices"][0]["message"]["tool_calls"]
+    assert [c["function"]["name"] for c in calls] == ["read"]
+    msgs += [r1["choices"][0]["message"] | {"content": r1["choices"][0]["message"]["content"] or ""},
+             {"role": "tool", "tool_call_id": calls[0]["id"], "content": "real"}]
+    r2 = httpx.post(f"{url}/v1/chat/completions", json={"model": "auto", "messages": msgs, "tools": TOOLS}).json()
+    assert r2["choices"][0]["message"]["content"] == "real answer"
+    assert fake.requests[1]["session"] == fake.requests[0]["session"]  # session reused
+    assert "client note" in fake.requests[1]["prompt"]

@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .agent import _scan_tool_calls, _strip_spans
+from .agent import _scan_tool_calls, _strip_spans, cut_fabricated_turn
 from .models import EFFORT_LEVELS, EffortOption
 
 BRIDGE_PREAMBLE = """\
@@ -349,6 +349,7 @@ class ParsedReply:
     text: str
     tool_calls: list[dict[str, Any]]  # {"id", "name", "arguments": dict}
     errors: list[str]
+    cut: bool = False  # the reply invented a tool result / turn and was cut there
 
 
 def _check_args(spec: ToolSpec | None, args: dict[str, Any]) -> str | None:
@@ -362,6 +363,7 @@ def _check_args(spec: ToolSpec | None, args: dict[str, Any]) -> str | None:
 
 
 def parse_reply(text: str, tools: list[ToolSpec]) -> ParsedReply:
+    text, cut = cut_fabricated_turn(text)
     specs = {t.name: t for t in tools}
     scanned = _scan_tool_calls(text)
     narration = _strip_spans(text, [(a, b) for _, a, b in scanned])
@@ -381,7 +383,14 @@ def parse_reply(text: str, tools: list[ToolSpec]) -> ParsedReply:
         calls.append(
             {"id": "call_" + secrets.token_hex(8), "name": call.name, "arguments": call.args}
         )
-    return ParsedReply(narration, calls, errors)
+    return ParsedReply(narration, calls, errors, cut)
+
+
+FABRICATION_NOTE = (
+    "[client note: your previous reply was cut where you started writing tool results "
+    "yourself. Those results were imagined and anything after them was discarded. The real "
+    "results are below. Never write <tool_result> or </assistant>; stop after your tool calls.]"
+)
 
 
 def repair_prompt(errors: list[str]) -> str:
@@ -401,7 +410,9 @@ class NarrationStreamer:
     full reply is known. What was emitted is always a prefix of the final narration.
     """
 
-    _TAG = "<tool_call"
+    # A tool call, or a turn marker the model should never write (see cut_fabricated_turn).
+    _TAGS = ("<tool_call", "<tool_result", "<assistant>", "</assistant>", "<user>", "</user>",
+             "<client_instruction>")
 
     def __init__(self) -> None:
         self.buffer = ""
@@ -412,15 +423,18 @@ class NarrationStreamer:
         self.buffer += chunk
         if self.blocked:
             return ""
-        idx = self.buffer.find(self._TAG, len(self.emitted))
-        if idx >= 0:
+        start = len(self.emitted)
+        hits = [i for i in (self.buffer.find(t, start) for t in self._TAGS) if i >= 0]
+        if hits:
             self.blocked = True
-            safe_end = idx
+            safe_end = min(hits)
         else:
             safe_end = len(self.buffer)
-            # Hold back a trailing prefix of "<tool_call".
-            for k in range(min(len(self._TAG) - 1, len(self.buffer)), 0, -1):
-                if self._TAG.startswith(self.buffer[-k:]):
+            # Hold back a trailing prefix of any tag ("<tool_c", "</assis", "<").
+            longest = max(len(t) for t in self._TAGS) - 1
+            for k in range(min(longest, len(self.buffer) - start), 0, -1):
+                tail = self.buffer[-k:]
+                if any(t.startswith(tail) for t in self._TAGS):
                     safe_end = len(self.buffer) - k
                     break
         # A tag inside a code fence also blocks streaming. The parser keeps such a tag as

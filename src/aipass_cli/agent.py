@@ -215,6 +215,26 @@ def parse_tool_calls(text: str) -> list[ToolCall]:
     return [call for call, _, _ in _scan_tool_calls(text)]
 
 
+# Markers of a turn the model has no business writing: a tool result or the start/end of
+# a transcript turn. A model that writes one has started imagining the client's answer.
+_FAKE_TURN_RE = re.compile(r"<tool_result\b|</?assistant>|</?user>|<client_instruction>")
+
+
+def cut_fabricated_turn(text: str) -> tuple[str, bool]:
+    """Drop everything from the first invented turn boundary on.
+
+    Some models write their tool calls, then a made-up ``<tool_result>`` and more calls
+    based on it. Only what comes before the invented result is real. Markers inside tool
+    call arguments (a file being written) or code fences (an example) don't count.
+    """
+    skip = [(a, b) for _, a, b in _scan_tool_calls(text)]
+    skip += [m.span() for m in _FENCE_RE.finditer(text)]
+    for m in _FAKE_TURN_RE.finditer(text):
+        if not any(a <= m.start() < b for a, b in skip):
+            return text[: m.start()], True  # no rstrip: streamed text must stay a prefix
+    return text, False
+
+
 def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
     out, pos = [], 0
     for a, b in spans:
@@ -681,6 +701,9 @@ def run_agent_turn(
             started = time.monotonic()
             text = request_reply(message)
             log("model_reply", step=step, text=text, elapsed_s=round(time.monotonic() - started, 3))
+            text, cut = cut_fabricated_turn(text)
+            if cut:
+                log("fabricated_turn_cut", step=step, kept_chars=len(text))
 
             scanned = _scan_tool_calls(text)
             calls = [c for c, _, _ in scanned]
