@@ -22,7 +22,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -121,6 +121,31 @@ class ChatRequest:
     include_usage: bool = False
     reasoning_effort: str | None = None
     tool_choice: Any = None
+
+
+T3_DELEGATE_TOOL = "mcp__t3-code__delegate_task"
+PI_SUBAGENT_TOOLS = frozenset({"subagent", "subagent_wait", "subagent_supervisor", "intercom"})
+T3_DELEGATE_NOTE = (
+    "Subagents: start every subagent with mcp__t3-code__delegate_task, giving each one a short "
+    "`title`, so the user can follow it as its own thread in T3 Code. Leave `target` unset so "
+    "the child uses this same model. pi's own subagent tools are not available here, even if "
+    "other instructions mention a native subagent tool."
+)
+
+
+def prefer_t3_delegate(req: "ChatRequest") -> "ChatRequest":
+    """Inside T3 Code, hide pi-subagents' tools so subagents run as visible T3 child threads.
+
+    pi offers both its own ``subagent`` tool and T3's ``delegate_task``; T3's guidance tells a
+    model to prefer the native one, whose children T3 can't show. Leaving the model only
+    ``delegate_task`` gives each child a titled thread the user can watch.
+    """
+    names = {t.name for t in req.tools}
+    if T3_DELEGATE_TOOL not in names or not names & PI_SUBAGENT_TOOLS:
+        return req
+    tools = [t for t in req.tools if t.name not in PI_SUBAGENT_TOOLS]
+    system = f"{req.system}\n\n{T3_DELEGATE_NOTE}" if req.system else T3_DELEGATE_NOTE
+    return replace(req, tools=tools, system=system)
 
 
 def _content_text(content: Any) -> str:

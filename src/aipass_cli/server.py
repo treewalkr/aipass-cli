@@ -41,6 +41,7 @@ from .bridge import (
     NarrationStreamer,
     SessionCache,
     estimate_tokens,
+    prefer_t3_delegate,
     fingerprint,
     parse_reply,
     parse_request,
@@ -152,6 +153,8 @@ class BridgeConfig:
     session_max_age: float = 24 * 3600
     # Model ids tried in order when the requested model's daily quota runs out.
     fallback: tuple[str, ...] = ()
+    # In T3 Code, hide pi's subagent tools so subagents become visible T3 child threads.
+    t3_delegate: bool = True
 
 
 class Bridge:
@@ -272,6 +275,8 @@ class Bridge:
 
     def complete(self, req: ChatRequest, emit: Emit, request_id: str = "") -> Completion:
         started = time.monotonic()
+        if self.config.t3_delegate:
+            req = prefer_t3_delegate(req)
         model = self.resolve_model(req.model)
         effort = resolve_reasoning_effort(req.reasoning_effort, self.config.default_effort)
         history, tail = split_tail(req.messages)
@@ -675,6 +680,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fallback", default=None, metavar="MODELS",
                    help="Comma-separated models to try when a model's daily quota runs out "
                    "(default: settings.json \"fallback\", else neon,3.5-flash; \"\" disables).")
+    p.add_argument("--no-t3-delegate", action="store_true",
+                   help="Keep pi's own subagent tools in T3 Code instead of forcing T3 delegate_task.")
     return p
 
 
@@ -706,7 +713,8 @@ def main(argv: list[str] | None = None) -> int:
     bridge = Bridge(
         client, models,
         BridgeConfig(default_effort=effort, web_search=args.web, keep_sessions=args.keep_sessions,
-                     fallback=fallback, session_file=SESSION_FILE),
+                     fallback=fallback, session_file=SESSION_FILE,
+                     t3_delegate=not args.no_t3_delegate),
         transcript=transcript,
     )
     state = ServerState(bridge, api_key=args.api_key, allow_any_host=not local,

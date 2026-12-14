@@ -258,3 +258,30 @@ def test_streamer_never_emits_invented_turn():
     p = parse_reply(text, [])
     out += st.finish(p.text)
     assert out == p.text and "fake" not in out and "</assistant" not in out
+
+
+# --- T3 delegate preference ---------------------------------------------------------
+
+
+def _tool(name):
+    return {"type": "function", "function": {"name": name, "description": name, "parameters": {"type": "object"}}}
+
+
+def test_t3_delegate_hides_pi_subagent_tools():
+    from aipass_cli.bridge import T3_DELEGATE_NOTE, parse_request, prefer_t3_delegate
+
+    req = parse_request({"model": "auto", "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+                         "tools": [_tool("read"), _tool("subagent"), _tool("subagent_wait"), _tool("subagent_supervisor"), _tool("intercom"),
+                                   _tool("mcp__t3-code__delegate_task")]})
+    out = prefer_t3_delegate(req)
+    assert [t.name for t in out.tools] == ["read", "mcp__t3-code__delegate_task"]
+    assert out.system.startswith("sys") and T3_DELEGATE_NOTE in out.system
+    assert prefer_t3_delegate(out) is out  # stable, so session fingerprints match across turns
+
+
+def test_t3_delegate_untouched_outside_t3():
+    from aipass_cli.bridge import parse_request, prefer_t3_delegate
+
+    req = parse_request({"model": "auto", "messages": [{"role": "user", "content": "hi"}],
+                         "tools": [_tool("read"), _tool("subagent")]})
+    assert prefer_t3_delegate(req) is req

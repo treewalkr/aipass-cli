@@ -385,3 +385,15 @@ def test_cut_reply_warns_model_on_next_turn(serve):
     assert r2["choices"][0]["message"]["content"] == "real answer"
     assert fake.requests[1]["session"] == fake.requests[0]["session"]  # session reused
     assert "client note" in fake.requests[1]["prompt"]
+
+
+def test_t3_delegate_preferred_in_prompt(serve):
+    tools = TOOLS + [
+        {"type": "function", "function": {"name": n, "description": n, "parameters": {"type": "object"}}}
+        for n in ("subagent", "mcp__t3-code__delegate_task")
+    ]
+    fake, url = serve(["ok"])
+    httpx.post(f"{url}/v1/chat/completions",
+               json={"model": "auto", "messages": [{"role": "user", "content": "go"}], "tools": tools})
+    prompt = fake.requests[0]["prompt"]
+    assert "- mcp__t3-code__delegate_task:" in prompt and "- subagent:" not in prompt
