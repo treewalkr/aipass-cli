@@ -1,8 +1,10 @@
 [project]
 name = "aipass-cli"
-version = "0.1.0"
+version = "0.1.0a1"
 description = "Claude Code-style interactive CLI for chatting with Gemini Enterprise via AiPass / Ardia"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28.0",
