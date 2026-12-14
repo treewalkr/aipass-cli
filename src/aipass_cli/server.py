@@ -673,6 +673,9 @@ class Handler(BaseHTTPRequestHandler):
 class _Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # The default listen backlog is 5: a 6th simultaneous connect (a T3 thread plus five
+    # delegated children) was reset by the OS. Allow plenty of parallel clients.
+    request_queue_size = 128
 
 
 def make_server(state: ServerState, host: str, port: int) -> ThreadingHTTPServer:
