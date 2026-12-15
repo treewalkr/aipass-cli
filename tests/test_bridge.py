@@ -88,7 +88,9 @@ def test_first_turn_prompt_has_preamble_instructions_tools_and_request():
     assert "# Client instructions\n\nSYS" in prompt
     assert '- read: Read a file. Returns its text.' in prompt
     assert '"required":["path"]' in prompt
-    assert prompt.endswith("# Request\n\nhello")
+    from aipass_cli.bridge import TOOLS_REMINDER
+
+    assert prompt.endswith("# Request\n\nhello\n\n" + TOOLS_REMINDER)
 
 
 def test_replay_prompt_contains_history_and_latest_messages():
@@ -345,3 +347,18 @@ def test_unfixable_json_still_reported():
 
     p = parse_reply('<tool_call name="bash">{"command": "echo "hi""}</tool_call>', [])
     assert p.tool_calls == [] and "Invalid JSON" in p.errors[0]
+
+
+def test_tools_reminder_only_on_user_turns_with_tools():
+    from aipass_cli.bridge import TOOLS_REMINDER, Message, render_turn
+
+    with_tools = parse_request(_body([{"role": "user", "content": "hi"}]))
+    no_tools = parse_request({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    assert render_turn([Message("user", "go")], with_tools).endswith(TOOLS_REMINDER)
+    assert TOOLS_REMINDER not in render_turn([Message("user", "go")], no_tools)
+    tool_only = [Message("tool", "out", tool_call_id="c1", name="read")]
+    assert TOOLS_REMINDER not in render_turn(tool_only, with_tools)
+
+
+def test_preamble_rules_out_builtin_connectors():
+    assert "connectors" in BRIDGE_PREAMBLE and "`gh`" in BRIDGE_PREAMBLE

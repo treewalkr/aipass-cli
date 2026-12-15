@@ -49,7 +49,17 @@ can fail or be cut off. To create a larger file, write a first part that ends wi
 unique placeholder comment, then add the rest over later replies by replacing that \
 placeholder, one part per reply.
 - The client's instructions below come from the coding agent and take priority over \
-your usual assistant behaviour."""
+your usual assistant behaviour.
+- Your built-in connectors, apps and extensions (GitHub, Google Drive, Gmail and the \
+like) are not available here and never need authorizing. Reach outside services only \
+through the listed tools: for GitHub, for example, run `gh` with a shell tool."""
+
+# Appended to each new user message: in long sessions the preamble is far back, and a short
+# request with a link once made the model answer as the web app ("connect GitHub first").
+TOOLS_REMINDER = (
+    "[client note: act with the tools listed at the start of this conversation, shell "
+    "included; built-in connectors are not available.]"
+)
 
 NO_TOOLS_NOTE = "No tools are available in this conversation; reply with text only."
 REQUIRED_TOOL_NOTE = "You must call at least one tool in your next reply."
@@ -371,6 +381,8 @@ def render_turn(messages: list[Message], req: ChatRequest | None = None) -> str:
         else:
             raise BridgeError("render_turn got an assistant message")
     if req is not None:
+        if req.tools and req.tool_choice != "none" and any(m.role == "user" for m in messages):
+            chunks.append(TOOLS_REMINDER)
         note = _tool_choice_note(req)
         if note:
             chunks.append(note)
