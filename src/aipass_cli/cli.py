@@ -8,6 +8,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Iterable
 
@@ -27,7 +28,7 @@ from rich.table import Table
 from rich.text import Text
 
 from .agent import AgentConfig, AgentError, ToolCall, run_agent_turn
-from .auth import AUTH_CACHE_FILE, DEFAULT_CACHE_DIR, AuthError, AuthManager
+from .auth import AUTH_CACHE_FILE, DEFAULT_CACHE_DIR, AuthError, AuthManager, AuthState, parse_iso_epoch
 from .client import ApiError, GeminiEnterpriseClient, SessionSummary
 from .models import (
     DEFAULT_MODELS,
@@ -69,7 +70,9 @@ SLASH_COMMANDS: list[tuple[str, str]] = [
     ("/fallback", "Show or set models to use when quota runs out (e.g. /fallback neon,3.5-flash)"),
     ("/web", "Toggle Google Web Search grounding on/off"),
     ("/thinking", "Toggle full thinking output on/off"),
-    ("/auth", "Refresh authentication from Ardia"),
+    ("/auth", "Refresh the access key and show when the login expires"),
+    ("/login", "Sign in again from Ardia (needed about once a day)"),
+    ("/logout", "Forget the saved login"),
     ("/clear", "Clear the screen"),
     ("/exit", "Exit the CLI"),
 ]
@@ -173,7 +176,7 @@ def _render_banner(state: ChatState) -> None:
         sess_str = "[dim]new chat[/dim]"
 
     body = (
-        f"[bold cyan]Gemini Enterprise[/bold cyan]  [dim]via AiPass / Ardia[/dim]\n"
+        f"[bold cyan]Gemini Enterprise[/bold cyan]  [dim]via AiPass[/dim]\n"
         f"[dim]Model:[/dim] [bold]{model_str}[/bold]  "
         f"[dim]· Effort:[/dim] {effort_str}  "
         f"[dim]· Web:[/dim] {web_str}  "
@@ -183,6 +186,25 @@ def _render_banner(state: ChatState) -> None:
         f"[dim]Type a message, /help for commands, Alt+Enter for newline, Ctrl+D to exit[/dim]"
     )
     state.console.print(Panel(body, border_style="cyan", padding=(0, 1)))
+
+
+def describe_login(auth_state: AuthState) -> str:
+    """One line saying whether Ardia is still needed and when to sign in again."""
+    if not auth_state.has_login:
+        return (
+            "[yellow]Ardia must stay open:[/yellow] its login cookies could not be read. "
+            "Update Ardia, then run `ge login` again."
+        )
+    try:
+        expires = parse_iso_epoch(auth_state.login_expires)
+    except ValueError:
+        return "[green]Login saved.[/green] You can close Ardia; run `ge login` again when it expires."
+    hours = max(0, round((expires - time.time()) / 3600))
+    when = datetime.fromtimestamp(expires).strftime("%a %H:%M")
+    return (
+        f"[green]Login saved.[/green] You can close Ardia; "
+        f"run `ge login` again after {when} (in about {hours}h)."
+    )
 
 
 def _print_help(console: Console) -> None:
@@ -509,16 +531,26 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             state.console.print(f"[red]Failed to delete session:[/red] {exc}")
         return True
 
-    if cmd == "/auth":
+    if cmd in ("/auth", "/login"):
         try:
-            with state.console.status("[cyan]Refreshing auth from Ardia…[/cyan]"):
-                auth_state = state.client.auth.refresh()
-                state.models = state.client.list_models()
+            if cmd == "/login":
+                with state.console.status("[cyan]Reading your login from Ardia…[/cyan]"):
+                    auth_state = state.client.auth.login()
+            else:
+                with state.console.status("[cyan]Refreshing access key…[/cyan]"):
+                    auth_state = state.client.auth.refresh()
+            state.models = state.client.list_models()
             state.console.print(
-                f"[green]Auth refreshed[/green] [dim](expires {auth_state.expiration_time})[/dim]"
+                f"[green]Access key refreshed[/green] [dim](expires {auth_state.expiration_time})[/dim]"
             )
-        except AuthError as exc:
-            state.console.print(f"[red]Auth refresh failed:[/red] {exc}")
+            state.console.print(describe_login(auth_state))
+        except (AuthError, ApiError) as exc:
+            state.console.print(f"[red]{cmd[1:].capitalize()} failed:[/red] {exc}")
+        return True
+
+    if cmd == "/logout":
+        state.client.auth.logout()
+        state.console.print("[green]Logged out.[/green] [dim]Run /login to sign in again.[/dim]")
         return True
 
     state.console.print(f"[yellow]Unknown command: {cmd}[/yellow] [dim](try /help)[/dim]")
@@ -963,12 +995,15 @@ def _saved_bash_allow(saved: dict) -> list[str]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ge",
-        description="Claude Code-style CLI for Gemini Enterprise via AiPass / Ardia.",
+        description="Claude Code-style CLI for Gemini Enterprise via AiPass.",
+        epilog="`ge login` saves your Gemini Enterprise login from Ardia (about once a day); "
+        "`ge logout` forgets it.",
     )
     parser.add_argument(
         "prompt",
         nargs="?",
-        help="Optional prompt for one-shot mode (omit to start interactive chat).",
+        help="Optional prompt for one-shot mode (omit to start interactive chat), "
+        "or `login` / `logout`.",
     )
     parser.add_argument(
         "-p",
@@ -1012,7 +1047,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--refresh-auth",
         action="store_true",
-        help="Force-refresh auth credentials from Ardia before starting.",
+        help="Fetch a new access key before starting (uses the saved login; no browser needed).",
     )
     parser.add_argument(
         "--list-models",
@@ -1073,6 +1108,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     auth_manager = AuthManager(cache_path=AUTH_CACHE_FILE)
+    if not args.prompt_flag and args.prompt in ("login", "logout"):
+        if args.prompt == "logout":
+            auth_manager.logout()
+            console.print("[green]Logged out.[/green] [dim]Run `ge login` to sign in again.[/dim]")
+            return 0
+        try:
+            with console.status("[cyan]Reading your login from Ardia…[/cyan]"):
+                auth_state = auth_manager.login()
+        except AuthError as exc:
+            console.print(f"[red]Login failed:[/red] {exc}")
+            return 1
+        console.print(describe_login(auth_state))
+        return 0 if auth_state.has_login else 1
+
     try:
         with GeminiEnterpriseClient(auth_manager=auth_manager, usage=UsageStore()) as client:
             if args.usage:

@@ -28,7 +28,7 @@ const CACHE_DIR = join(homedir(), ".cache", "aipass-cli");
 const CATALOG_FILE = join(CACHE_DIR, "models-catalog.json");
 const SERVER_LOG = join(CACHE_DIR, "ge-serve.log");
 const IDLE_EXIT_SECONDS = 1800;
-const START_TIMEOUT_MS = 60_000; // first start may need a browser-based auth refresh
+const START_TIMEOUT_MS = 60_000; // first start may need to read the login from Ardia again
 const HEALTH_TTL_MS = 15_000;
 
 interface CatalogModel {

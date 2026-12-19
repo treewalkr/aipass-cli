@@ -1,6 +1,6 @@
 # aipass-cli (`ge`)
 
-Chat with **Gemini Enterprise** from the terminal using your **AiPass** login in the **Ardia** browser, or use it as a model provider in the [pi](https://pi.dev) coding agent.
+Chat with **Gemini Enterprise** from the terminal using your **AiPass** login, or use it as a model provider in the [pi](https://pi.dev) coding agent.
 
 ## Install
 
@@ -8,6 +8,18 @@ Chat with **Gemini Enterprise** from the terminal using your **AiPass** login in
 uv sync
 uv tool install -e .   # optional: makes `ge` available everywhere
 ```
+
+## Login
+
+Open AiPass (https://de.aipass.net/chat) in the **Ardia** browser, click "ใช้งาน Gemini Enterprise", then run:
+
+```bash
+uv run ge login
+```
+
+This saves your Gemini Enterprise login cookies in `~/.cache/aipass-cli/auth.json` (readable only by you), so you can close Ardia. The login lasts about a day; `ge login` prints when it runs out. After that, open Ardia and run `ge login` again. If Ardia happens to be open when the login runs out, `ge` renews it by itself.
+
+`uv run ge logout` deletes the saved login.
 
 ## Chat
 
@@ -85,7 +97,9 @@ Run `scripts/serve.sh restart` after pulling new code. Conversations survive a r
 | `/sessions` | List recent conversations |
 | `/resume <#\|id>` | Resume a conversation |
 | `/delete` | Delete the current conversation |
-| `/auth` | Refresh your login from Ardia |
+| `/auth` | Refresh the access key and show when the login expires |
+| `/login` | Sign in again from Ardia (about once a day) |
+| `/logout` | Forget the saved login |
 | `/clear` | Clear the screen |
 | `/exit` | Quit (also Ctrl+D; Alt+Enter inserts a newline) |
 

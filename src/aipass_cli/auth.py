@@ -1,9 +1,10 @@
-"""Authentication manager for Gemini Enterprise via Ardia browser bridge.
+"""Authentication manager for Gemini Enterprise.
 
-Fetches a short-lived XSRF signing key from ``/auth/getoxsrf`` inside the
-user's authenticated Ardia browser session, caches it locally (0600), and
-mints HS256 JWT bearer tokens in pure Python for direct Discovery Engine
-API calls.
+``login()`` copies the Gemini Enterprise login cookies out of the user's Ardia
+browser once and saves them locally (0600). After that the short-lived XSRF
+signing key is fetched from ``/auth/getoxsrf`` over plain HTTP, so Ardia can be
+closed until the login itself expires (about a day). HS256 JWT bearer tokens
+are minted in pure Python for direct Discovery Engine API calls.
 """
 
 from __future__ import annotations
@@ -18,20 +19,33 @@ import os
 import re
 import subprocess
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx
+
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "aipass-cli"
 AUTH_CACHE_FILE = DEFAULT_CACHE_DIR / "auth.json"
 ARDIA_SESSION_NAME = "aipass-cli-auth"
 EXPIRY_MARGIN_SECONDS = 120
+SESSION_COOKIE = "__Secure-C_SES"
+LOGIN_COOKIES = (SESSION_COOKIE, "__Host-C_OSES")
+XSRF_FIELDS = ("xsrfToken", "keyId", "issuedAt", "expirationTime")
+HTTP_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 class AuthError(RuntimeError):
     """Raised when Gemini Enterprise authentication fails or cannot be refreshed."""
+
+
+class LoginExpired(AuthError):
+    """Raised when the saved login cookies are no longer accepted."""
 
 
 @dataclass
@@ -45,6 +59,13 @@ class AuthState:
     issued_at: str
     expiration_time: str
     home_url: str = ""
+    # Login cookies saved by `ge login`; with them the key refreshes without a browser.
+    cookies: dict[str, str] = field(default_factory=dict)
+    login_expires: str = ""  # when the login cookie expires (ISO-8601 UTC), if known
+
+    @property
+    def has_login(self) -> bool:
+        return all(self.cookies.get(name) for name in LOGIN_COOKIES)
 
     @property
     def api_origin(self) -> str:
@@ -222,11 +243,84 @@ def _fetch_xsrf_from_selected_tab(session: str) -> dict[str, Any]:
     return parsed
 
 
-class AuthManager:
-    """Loads, caches, and refreshes Gemini Enterprise auth via Ardia."""
+def _read_login_cookies_from_selected_tab(session: str) -> tuple[dict[str, str], str]:
+    """Return the login cookies of the session's tab and when the login expires ("" if unknown)."""
+    try:
+        data = json.loads(_run_ardia(["browse", "--session", session, "cookies", "get", "--json"]))
+    except (AuthError, ValueError):
+        return {}, ""
+    found: list[Any] = []
 
-    def __init__(self, cache_path: Path = AUTH_CACHE_FILE) -> None:
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if isinstance(node.get("cookies"), list):
+                found.extend(node["cookies"])
+            else:
+                for value in node.values():
+                    walk(value)
+
+    walk(data)
+    cookies: dict[str, str] = {}
+    expires = ""
+    for item in found:
+        if not isinstance(item, dict) or item.get("name") not in LOGIN_COOKIES:
+            continue
+        if not isinstance(item.get("value"), str) or not item["value"]:
+            continue
+        cookies[item["name"]] = item["value"]
+        exp = item.get("expires")
+        if item["name"] == SESSION_COOKIE and isinstance(exp, (int, float)) and exp > 0:
+            expires = datetime.fromtimestamp(exp, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if not all(name in cookies for name in LOGIN_COOKIES):
+        return {}, ""
+    return cookies, expires
+
+
+def _fetch_xsrf_http(
+    state: AuthState, transport: httpx.BaseTransport | None = None
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Fetch a new signing key with the saved login cookies, without a browser.
+
+    Returns the key fields and the cookies to keep (the server may reissue them).
+    """
+    try:
+        with httpx.Client(transport=transport, timeout=20.0, follow_redirects=False) as http:
+            resp = http.get(
+                f"{state.origin}/auth/getoxsrf",
+                params={"csesidx": state.csesidx},
+                headers={
+                    "User-Agent": HTTP_USER_AGENT,
+                    "Cookie": "; ".join(f"{k}={v}" for k, v in state.cookies.items()),
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise AuthError(f"Could not reach Gemini Enterprise to refresh auth: {exc}") from exc
+
+    if resp.status_code >= 500:
+        raise AuthError(f"Gemini Enterprise auth refresh failed (HTTP {resp.status_code}).")
+    try:
+        data = json.loads(re.sub(r"^\)\]\}'\n?", "", resp.text))
+    except ValueError:
+        data = None
+    if resp.status_code != 200 or not isinstance(data, dict) or not all(data.get(k) for k in XSRF_FIELDS):
+        raise LoginExpired(f"Saved Gemini Enterprise login was not accepted (HTTP {resp.status_code}).")
+
+    cookies = dict(state.cookies)
+    for name in LOGIN_COOKIES:
+        value = resp.cookies.get(name)
+        if value:
+            cookies[name] = value
+    return data, cookies
+
+
+class AuthManager:
+    """Loads, caches, and refreshes Gemini Enterprise auth."""
+
+    def __init__(
+        self, cache_path: Path = AUTH_CACHE_FILE, transport: httpx.BaseTransport | None = None
+    ) -> None:
         self.cache_path = cache_path
+        self._transport = transport
         self._state: AuthState | None = None
 
     def load_cached(self) -> AuthState | None:
@@ -256,7 +350,55 @@ class AuthManager:
         return self.refresh()
 
     def refresh(self) -> AuthState:
-        """Refresh XSRF signing credentials from Ardia without disrupting the user."""
+        """Get a new signing key: over HTTP with the saved login, else from Ardia."""
+        disk = self.load_cached()
+        if (
+            disk
+            and self._state
+            and disk.is_valid()
+            and disk.issued_at > self._state.issued_at
+        ):
+            # Another process (e.g. `ge login`) already saved a newer key.
+            self._state = disk
+            return disk
+
+        saved = disk or self._state
+        if not (saved and saved.has_login):
+            try:
+                return self.login()
+            except AuthError as exc:
+                raise AuthError(f"{exc}\nThen run `ge login`.") from exc
+        try:
+            data, cookies = _fetch_xsrf_http(saved, self._transport)
+        except LoginExpired:
+            try:
+                return self.login()
+            except AuthError as exc:
+                raise AuthError(
+                    "Your Gemini Enterprise login has expired. Open Gemini Enterprise in Ardia, "
+                    f"then run `ge login`.\nDetail: {exc}"
+                ) from exc
+        state = AuthState(
+            **{
+                **asdict(saved),
+                "xsrf_token": data["xsrfToken"],
+                "key_id": data["keyId"],
+                "issued_at": data["issuedAt"],
+                "expiration_time": data["expirationTime"],
+                "cookies": cookies,
+            }
+        )
+        self._state = state
+        self.save_cached(state)
+        return state
+
+    def logout(self) -> None:
+        """Forget the saved login and signing key."""
+        self._state = None
+        self.cache_path.unlink(missing_ok=True)
+
+    def login(self) -> AuthState:
+        """Read the login cookies and a signing key from Ardia, and save them."""
         tabs = _list_ardia_tabs()
         ge_tab = next(
             (
@@ -269,6 +411,8 @@ class AuthManager:
         )
 
         opened_temp_tab = False
+        cookies: dict[str, str] = {}
+        login_expires = ""
         try:
             if ge_tab is not None:
                 try:
@@ -299,6 +443,8 @@ class AuthManager:
                         "'ใช้งาน Gemini Enterprise', then try again."
                     )
                 result = _fetch_xsrf_from_selected_tab(ARDIA_SESSION_NAME)
+            if not result.get("error"):
+                cookies, login_expires = _read_login_cookies_from_selected_tab(ARDIA_SESSION_NAME)
         finally:
             if opened_temp_tab:
                 try:
@@ -313,8 +459,7 @@ class AuthManager:
             )
 
         data = result.get("data") or {}
-        required = ("xsrfToken", "keyId", "issuedAt", "expirationTime")
-        if not all(data.get(k) for k in required):
+        if not all(data.get(k) for k in XSRF_FIELDS):
             status = data.get("httpStatus")
             raise AuthError(
                 f"Gemini Enterprise session appears signed out (HTTP {status or 'unknown'}). "
@@ -331,6 +476,8 @@ class AuthManager:
             issued_at=data["issuedAt"],
             expiration_time=data["expirationTime"],
             home_url=result.get("homeUrl", ""),
+            cookies=cookies,
+            login_expires=login_expires,
         )
         self._state = state
         self.save_cached(state)
@@ -351,3 +498,11 @@ class LockedAuth:
     def refresh(self) -> AuthState:
         with self._lock:
             return self._inner.refresh()
+
+    def login(self) -> AuthState:
+        with self._lock:
+            return self._inner.login()
+
+    def logout(self) -> None:
+        with self._lock:
+            self._inner.logout()

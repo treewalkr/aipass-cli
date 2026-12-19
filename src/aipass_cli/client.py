@@ -68,7 +68,7 @@ def _extract_session_id(name_or_id: str) -> str:
 
 
 class GeminiEnterpriseClient:
-    """HTTP client talking directly to Gemini Enterprise using Ardia-derived JWT auth."""
+    """HTTP client talking directly to Gemini Enterprise using self-minted JWT auth."""
 
     def __init__(
         self,

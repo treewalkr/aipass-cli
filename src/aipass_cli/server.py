@@ -112,7 +112,7 @@ def map_error(exc: Exception) -> UpstreamError:
     if isinstance(exc, AuthError):
         return UpstreamError(
             401, "authentication_error",
-            f"Gemini Enterprise authentication failed: {exc}. Run `ge --refresh-auth`.",
+            f"Gemini Enterprise authentication failed: {exc}",
         )
     if isinstance(exc, ApiError) and exc.status_code == 401:
         return UpstreamError(401, "authentication_error", f"Gemini Enterprise authentication failed: {exc}")

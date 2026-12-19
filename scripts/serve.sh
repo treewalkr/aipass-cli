@@ -57,7 +57,7 @@ cmd_start() {
 	nohup uv run --quiet --project "$REPO" ge-serve --port "$PORT" --idle-exit "$IDLE_EXIT" \
 		>>"$LOG" 2>&1 </dev/null &
 	local child=$!
-	# The first start may refresh auth through the browser, so allow up to 60s.
+	# The first start may read an expired login from Ardia again, so allow up to 60s.
 	for _ in $(seq 1 150); do
 		if health >/dev/null; then
 			echo "running at $URL (pid $(server_pid))"

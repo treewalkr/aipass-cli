@@ -74,11 +74,11 @@ echo "Checking Gemini Enterprise auth"
 if uv run --quiet --project "$REPO" python -c '
 from aipass_cli.auth import AuthManager, AUTH_CACHE_FILE
 s = AuthManager(cache_path=AUTH_CACHE_FILE).load_cached()
-raise SystemExit(0 if s and s.is_valid() else 1)
+raise SystemExit(0 if s and s.has_login else 1)
 ' 2>/dev/null; then
-	ok "cached auth is valid"
+	ok "a Gemini Enterprise login is saved"
 else
-	warn "no valid cached auth yet; the first request will refresh it through Ardia (run 'uv run ge --refresh-auth' to do it now)"
+	warn "no saved login yet; open Gemini Enterprise in Ardia and run 'uv run ge login'"
 fi
 
 echo
