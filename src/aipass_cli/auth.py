@@ -18,6 +18,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -333,11 +334,17 @@ class AuthManager:
             return None
 
     def save_cached(self, state: AuthState) -> None:
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.cache_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(state), indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        tmp.replace(self.cache_path)
+        # Holds login cookies: private from the first byte, and a temp name of its own so
+        # ge and ge-serve saving at the same time never mix.
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=self.cache_path.parent, prefix=".auth-", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(asdict(state), fh, indent=2)
+            os.replace(tmp, self.cache_path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def get_state(self, force_refresh: bool = False) -> AuthState:
         if not force_refresh:

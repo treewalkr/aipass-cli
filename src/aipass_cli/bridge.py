@@ -583,7 +583,8 @@ def fingerprint(req_system: str, tools: list[ToolSpec], messages: list[Message])
         sort_keys=True,
         ensure_ascii=False,
     )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    # "replace": a client that cuts text mid-emoji sends a lone surrogate, which UTF-8 rejects.
+    return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()
 
 
 class SessionCache:
@@ -624,6 +625,9 @@ class SessionCache:
     def put(self, key: str, session: str) -> None:
         evicted: list[str] = []
         with self._lock:
+            replaced = self._entries.get(key)
+            if replaced is not None and replaced[0] != session:
+                evicted.append(replaced[0])  # two identical conversations: keep the newest
             self._entries[key] = (session, time.time())
             self._entries.move_to_end(key)
             while len(self._entries) > self._max:

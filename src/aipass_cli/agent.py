@@ -353,12 +353,13 @@ def _tool_read(args: dict[str, Any], cwd: Path) -> ToolResult:
 def _tool_write(args: dict[str, Any], cwd: Path) -> ToolResult:
     path = _resolve_path(_require_str(args, "path"), cwd)
     content = _require_str(args, "content")
+    data = content.encode("utf-8")  # before opening: a failure must not empty the file
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
+        path.write_bytes(data)
     except OSError as exc:
         return ToolResult("write", str(exc), True)
-    return ToolResult("write", f"Wrote {len(content.encode('utf-8'))} bytes to {path}")
+    return ToolResult("write", f"Wrote {len(data)} bytes to {path}")
 
 
 def _optional_bool(args: dict[str, Any], name: str) -> bool:
@@ -382,9 +383,19 @@ def _tool_edit(args: dict[str, Any], cwd: Path) -> ToolResult:
     if not path.is_file():
         return ToolResult("edit", f"Not a file: {path}", True)
     try:
-        content = path.read_text(encoding="utf-8")
+        content = path.read_bytes().decode("utf-8")
     except UnicodeDecodeError:
         return ToolResult("edit", f"Not a UTF-8 text file: {path}", True)
+    # read shows lines without their endings, so old_string never has the "\r" of a CRLF
+    # file. Match on "\n" and put the endings back, leaving untouched lines as they were.
+    crlf = content.count("\r\n")
+    if crlf and crlf == content.count("\n"):
+        content, old, new = (s.replace("\r\n", "\n") for s in (content, old, new))
+    elif crlf and old not in content:
+        crlf = 0
+        old, new = (s.replace("\r\n", "\n").replace("\n", "\r\n") for s in (old, new))
+    else:
+        crlf = 0
     count = content.count(old)
     if count == 0:
         return ToolResult(
@@ -401,7 +412,9 @@ def _tool_edit(args: dict[str, Any], cwd: Path) -> ToolResult:
             True,
         )
     updated = content.replace(old, new) if replace_all else content.replace(old, new, 1)
-    path.write_text(updated, encoding="utf-8")
+    if crlf:
+        updated = updated.replace("\n", "\r\n")
+    path.write_bytes(updated.encode("utf-8"))
     replaced = count if replace_all else 1
     noun = "occurrence" if replaced == 1 else "occurrences"
     return ToolResult("edit", f"Edited {path}: replaced {replaced} {noun}")
@@ -509,6 +522,13 @@ def _tail(text: str) -> str:
     return body
 
 
+def _kill_tree(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        proc.kill()
+
+
 def _tool_bash(args: dict[str, Any], cwd: Path) -> ToolResult:
     command = _require_str(args, "command")
     timeout = args.get("timeout", DEFAULT_BASH_TIMEOUT)
@@ -532,13 +552,15 @@ def _tool_bash(args: dict[str, Any], cwd: Path) -> ToolResult:
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            proc.kill()
+        _kill_tree(proc)
         stdout, stderr = proc.communicate()
         out = f"$ {command}\n{_as_text(stdout)}{_as_text(stderr)}\n[timeout after {timeout}s]"
         return ToolResult("bash", _tail(out), True)
+    except BaseException:
+        # Ctrl+C reaches only our own process group: stop the command too.
+        _kill_tree(proc)
+        proc.wait()
+        raise
 
     code = proc.returncode
     out = f"$ {command}\n{_as_text(stdout)}{_as_text(stderr)}\n[exit {code}]"
@@ -578,7 +600,10 @@ def execute_tool(
     if tool is None:
         return ToolResult(call.name, f"Unknown tool: {call.name}", True)
     policy = policy or Policy(Path(cwd), auto_approve=auto_approve)
-    decision = policy.decide(call.name, call.args, _target_path(call, Path(cwd)))
+    try:
+        decision = policy.decide(call.name, call.args, _target_path(call, Path(cwd)))
+    except (OSError, ValueError, RuntimeError) as exc:  # e.g. unknown ~user, NUL byte
+        return ToolResult(call.name, f"Invalid arguments: {exc}", True)
     if decision.action == "deny":
         return ToolResult(call.name, decision.reason, True)
     if decision.action == "ask":
@@ -589,9 +614,7 @@ def execute_tool(
             return ToolResult(call.name, f"Denied by user: {call.name} requires approval", True)
     try:
         return tool(call.args, Path(cwd))
-    except _ArgError as exc:
-        return ToolResult(call.name, str(exc), True)
-    except OSError as exc:
+    except (_ArgError, OSError, ValueError, RuntimeError) as exc:
         return ToolResult(call.name, str(exc), True)
 
 
@@ -690,7 +713,10 @@ def run_agent_turn(
                         chunks.append(ev.text)
                     elif ev.kind == "error":
                         raise _RetryableError(ev.text)
-                return "".join(chunks)
+                reply = "".join(chunks)
+                if not reply.strip():
+                    raise _RetryableError("empty reply from Gemini Enterprise")
+                return reply
             except Exception as exc:
                 if is_quota_exhausted(exc) and chain:
                     nxt = chain.pop(0)

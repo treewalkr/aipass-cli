@@ -3,7 +3,8 @@
 Decides, before a tool runs, whether to allow it, ask the user, or refuse:
 
 - secret files (``.env``, ``~/.ssh``, keys, credential files) are refused for every tool;
-- ``edit`` and ``write`` must stay inside the working directory;
+- ``edit`` and ``write`` must stay inside the working directory and out of ``.git``
+  (its config and hooks run commands);
 - read-only mode refuses ``edit``, ``write`` and ``bash``;
 - ``bash`` commands on a safe allowlist run without asking, but only as plain commands
   (no ``;``, pipes, redirects, substitutions or globs) that touch no secret files;
@@ -39,6 +40,8 @@ _ENV_EXAMPLES = re.compile(r"^\.env\.(example|sample|template|dist)$", re.IGNORE
 
 def secret_reason(path: Path) -> str | None:
     """Why ``path`` (absolute, resolved) is a secret file, or None."""
+    # Compared in lower case: macOS opens ``~/.SSH/ID_RSA`` as ``~/.ssh/id_rsa``.
+    path = Path(str(path).lower())
     name = path.name
     if _ENV_EXAMPLES.match(name):
         return None
@@ -46,11 +49,12 @@ def secret_reason(path: Path) -> str | None:
         return f"{name} looks like a secret file"
     if any(part in _SECRET_DIRS for part in path.parts):
         return "path is inside a credentials directory"
-    home = Path.home()
+    home = Path(str(Path.home()).lower())
     for rel in _SECRET_HOME_PATHS:
         if path == home / rel or (home / rel) in path.parents:
             return "path holds cloud or agent credentials"
     cache = DEFAULT_CACHE_DIR.resolve() if DEFAULT_CACHE_DIR.exists() else DEFAULT_CACHE_DIR
+    cache = Path(str(cache).lower())
     if path == cache or cache in path.parents:
         return "path is aipass-cli's own auth cache and logs"
     return None
@@ -75,7 +79,13 @@ SAFE_COMMANDS: tuple[str, ...] = (
 # Shell syntax that can chain, redirect, substitute or expand into other commands/files.
 _SHELL_META = re.compile(r"[;&|<>`$(){}\n\\*?\[\]]")
 # Options that make an otherwise read-only command write files or run programs.
-_UNSAFE_OPTIONS = ("--output", "--pre", "-exec", "--exec", "--ext-diff", "-o")
+_UNSAFE_OPTIONS = ("--output", "--pre", "--hostname-bin", "-exec", "--exec", "--ext-diff", "-o")
+# Searches of a whole tree, hidden files included, would print secret files that are never
+# named in the command. Plain ``rg`` skips hidden and ignored files, so it stays allowed.
+_BROAD_SEARCH = {
+    "grep": re.compile(r"-[^-]*[rRd]|--(r|de|di)"),
+    "rg": re.compile(r"-[^-]*[u.]|--(hidden|no-ignore|unrestricted)"),
+}
 
 _DESTRUCTIVE: tuple[tuple[re.Pattern[str], str], ...] = tuple(
     (re.compile(p, re.IGNORECASE), why)
@@ -122,10 +132,13 @@ def secret_reference(command: str, cwd: Path) -> str | None:
         for piece in re.split(r"[=:]", token):
             if not piece or piece.startswith("-"):
                 continue
-            candidate = Path(piece).expanduser()
-            if not candidate.is_absolute():
-                candidate = cwd / candidate
-            reason = secret_reason(candidate.resolve())
+            try:
+                candidate = Path(piece).expanduser()
+                if not candidate.is_absolute():
+                    candidate = cwd / candidate
+                reason = secret_reason(candidate.resolve())
+            except (OSError, ValueError, RuntimeError):
+                continue  # not a usable path (unknown ~user, NUL byte, too long)
             if reason:
                 return f"{piece}: {reason}"
     return None
@@ -145,9 +158,13 @@ def allowlisted(command: str, extra: tuple[str, ...] | list[str] = ()) -> str | 
         return None
     if any(w == opt or w.startswith(opt + "=") or (opt.startswith("--") and w.startswith(opt)) for w in words for opt in _UNSAFE_OPTIONS):
         return None
+    broad = _BROAD_SEARCH.get(words[0])
     for prefix in (*SAFE_COMMANDS, *extra):
-        if _matches_prefix(words, prefix):
-            return prefix
+        if not _matches_prefix(words, prefix):
+            continue
+        if prefix in SAFE_COMMANDS and broad and any(broad.match(w) for w in words[1:]):
+            continue
+        return prefix
     return None
 
 
@@ -179,6 +196,12 @@ class Policy:
                 "deny",
                 f"Refused: {tool} outside the working directory ({path}). "
                 f"Only files under {self.cwd.resolve()} may be changed.",
+            )
+        if tool in ("edit", "write") and ".git" in (
+            part.lower() for part in path.relative_to(self.cwd.resolve()).parts
+        ):
+            return Decision(
+                "deny", f"Refused: {tool} inside .git ({path}). Git's config and hooks can run commands."
             )
         return None
 

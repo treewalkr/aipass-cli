@@ -286,6 +286,8 @@ def test_request_guards(serve):
     assert r.status_code == 415
     r = httpx.post(f"{url}/v1/chat/completions", content=b"{nope", headers={**ok_headers, "Content-Type": "application/json"})
     assert r.status_code == 400
+    r = chat(url, [{"role": "assistant", "tool_calls": ["not an object"]}], headers=ok_headers)
+    assert r.status_code == 400
     r = chat(url, [USER], model="no-such-model", headers=ok_headers)
     assert r.status_code == 404 and "not found" in r.json()["error"]["message"]
     assert httpx.get(f"{url}/health", headers=ok_headers).status_code == 200

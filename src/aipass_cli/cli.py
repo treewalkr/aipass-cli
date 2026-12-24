@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
 import re
 import sys
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +24,7 @@ from prompt_toolkit.styles import Style
 from rich.console import Console, Group
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.markup import escape
 from rich.panel import Panel
 from rich.spinner import Spinner
 from rich.table import Table
@@ -171,7 +174,7 @@ def _render_banner(state: ChatState) -> None:
         sid = state.session_name.rsplit("/", 1)[-1][-8:]
         sess_str = f"[cyan]…{sid}[/cyan]"
         if state.session_title:
-            sess_str += f" ({state.session_title})"
+            sess_str += f" ({escape(state.session_title)})"
     else:
         sess_str = "[dim]new chat[/dim]"
 
@@ -311,7 +314,7 @@ def _print_sessions(state: ChatState) -> None:
     try:
         sessions = state.client.list_sessions(page_size=20)
     except (ApiError, AuthError) as exc:
-        state.console.print(f"[red]Error listing sessions:[/red] {exc}")
+        state.console.print(f"[red]Error listing sessions:[/red] {escape(str(exc))}")
         return
 
     state.recent_sessions = sessions
@@ -327,7 +330,7 @@ def _print_sessions(state: ChatState) -> None:
     for idx, s in enumerate(sessions, start=1):
         marker = "● " if s.name == state.session_name else "  "
         updated = s.update_time[:19].replace("T", " ") if s.update_time else ""
-        table.add_row(str(idx), f"{marker}{s.display_name}", s.session_id, updated)
+        table.add_row(str(idx), f"{marker}{escape(s.display_name)}", s.session_id, updated)
     state.console.print(table)
     state.console.print("[dim]Use /resume <number|session_id> to continue a conversation.[/dim]")
 
@@ -344,7 +347,7 @@ def _resume_session(state: ChatState, arg: str) -> None:
             try:
                 state.recent_sessions = state.client.list_sessions(page_size=20)
             except (ApiError, AuthError) as exc:
-                state.console.print(f"[red]Error:[/red] {exc}")
+                state.console.print(f"[red]Error:[/red] {escape(str(exc))}")
                 return
         if 0 <= idx < len(state.recent_sessions):
             target = state.recent_sessions[idx].session_id
@@ -355,18 +358,18 @@ def _resume_session(state: ChatState, arg: str) -> None:
     try:
         detail = state.client.get_session(target)
     except (ApiError, AuthError) as exc:
-        state.console.print(f"[red]Failed to load session:[/red] {exc}")
+        state.console.print(f"[red]Failed to load session:[/red] {escape(str(exc))}")
         return
 
     state.session_name = detail.name
     state.session_title = detail.display_name
     state.console.print(
-        f"[green]Resumed[/green] [bold]{detail.display_name}[/bold] "
+        f"[green]Resumed[/green] [bold]{escape(detail.display_name)}[/bold] "
         f"[dim]({detail.session_id}, {len(detail.turns)} turns)[/dim]"
     )
     for turn in detail.turns[-3:]:
         if turn.user_text:
-            state.console.print(f"\n[bold blue]❯[/bold blue] {turn.user_text}")
+            state.console.print(f"\n[bold blue]❯[/bold blue] {escape(turn.user_text)}")
         if turn.assistant_text:
             state.console.print(Markdown(turn.assistant_text))
 
@@ -401,7 +404,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             return True
         matched = resolve_model(arg, state.models)
         if not matched:
-            state.console.print(f"[yellow]Unknown model '{arg}'.[/yellow]")
+            state.console.print(f"[yellow]Unknown model '{escape(arg)}'.[/yellow]")
             _print_models(state)
             return True
         state.current_model = matched
@@ -418,7 +421,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             return True
         matched = resolve_effort(arg)
         if not matched:
-            state.console.print(f"[yellow]Unknown effort level '{arg}'.[/yellow]")
+            state.console.print(f"[yellow]Unknown effort level '{escape(arg)}'.[/yellow]")
             _print_efforts(state)
             return True
         state.effort = matched
@@ -451,14 +454,14 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             if rule not in state.bash_allow:
                 state.bash_allow.append(rule)
                 save_settings(SETTINGS_FILE, bash_allow=state.bash_allow)
-            state.console.print(f"Saved: commands starting with [bold]{rule}[/bold] run without asking.")
+            state.console.print(f"Saved: commands starting with [bold]{escape(rule)}[/bold] run without asking.")
             state.console.print("[dim]Only plain commands match (no ;, |, >, $() or globs); destructive commands still ask.[/dim]")
             return True
         state.console.print("[bold]Run without asking[/bold] (plain commands only):")
         state.console.print("  built in: " + ", ".join(SAFE_COMMANDS))
-        state.console.print("  saved:    " + (", ".join(state.bash_allow) or "[dim]none (add with /allow <command prefix>)[/dim]"))
+        state.console.print("  saved:    " + (escape(", ".join(state.bash_allow)) or "[dim]none (add with /allow <command prefix>)[/dim]"))
         session = sorted(state.session_allow)
-        state.console.print("  session:  " + (", ".join(session) or "[dim]none[/dim]"))
+        state.console.print("  session:  " + (escape(", ".join(session)) or "[dim]none[/dim]"))
         return True
 
     if cmd == "/disallow":
@@ -466,9 +469,9 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
         if rule in state.bash_allow:
             state.bash_allow.remove(rule)
             save_settings(SETTINGS_FILE, bash_allow=state.bash_allow)
-            state.console.print(f"Removed {rule}.")
+            state.console.print(f"Removed {escape(rule)}.")
         else:
-            state.console.print(f"[yellow]No saved rule {rule!r}. /allow lists them.[/yellow]")
+            state.console.print(f"[yellow]No saved rule {escape(repr(rule))}. /allow lists them.[/yellow]")
         return True
 
     if cmd == "/usage":
@@ -480,7 +483,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             value = "" if arg.lower() in ("off", "none") else arg
             ids, unknown = configured_fallback({}, value, state.models)
             if unknown:
-                state.console.print(f"[yellow]Unknown model(s): {', '.join(unknown)}[/yellow]")
+                state.console.print(f"[yellow]Unknown model(s): {escape(', '.join(unknown))}[/yellow]")
                 return True
             state.fallback = ids
             save_settings(SETTINGS_FILE, fallback=[model_key(m) for m in ids])
@@ -528,7 +531,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             state.session_name = None
             state.session_title = ""
         except (ApiError, AuthError) as exc:
-            state.console.print(f"[red]Failed to delete session:[/red] {exc}")
+            state.console.print(f"[red]Failed to delete session:[/red] {escape(str(exc))}")
         return True
 
     if cmd in ("/auth", "/login"):
@@ -545,7 +548,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
             )
             state.console.print(describe_login(auth_state))
         except (AuthError, ApiError) as exc:
-            state.console.print(f"[red]{cmd[1:].capitalize()} failed:[/red] {exc}")
+            state.console.print(f"[red]{cmd[1:].capitalize()} failed:[/red] {escape(str(exc))}")
         return True
 
     if cmd == "/logout":
@@ -553,7 +556,7 @@ def _handle_slash_command(state: ChatState, line: str) -> bool:
         state.console.print("[green]Logged out.[/green] [dim]Run /login to sign in again.[/dim]")
         return True
 
-    state.console.print(f"[yellow]Unknown command: {cmd}[/yellow] [dim](try /help)[/dim]")
+    state.console.print(f"[yellow]Unknown command: {escape(cmd)}[/yellow] [dim](try /help)[/dim]")
     return True
 
 
@@ -657,7 +660,7 @@ def _stream_turn_interactive(state: ChatState, prompt: str) -> None:
     if citations:
         state.console.print("\n[dim bold]Sources[/dim bold]")
         for i, (title, url) in enumerate(citations[:8], start=1):
-            state.console.print(f"  [dim]{i}. {title} — {url}[/dim]")
+            state.console.print(f"  [dim]{i}. {escape(title)} — {escape(url)}[/dim]")
 
     if not answer_chunks and not interrupted:
         state.console.print("[yellow](No text returned by Gemini Enterprise)[/yellow]")
@@ -736,19 +739,55 @@ def _run_oneshot(
                 pass
 
 
+def _visible(text: str) -> str:
+    """Show control and text-direction characters as escapes.
+
+    The model writes this text: a raw carriage return or ANSI code could hide part of the
+    command the user is asked to approve.
+    """
+    return "".join(
+        ch if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf", "Cs")
+        else ch.encode("unicode_escape").decode("ascii")
+        for ch in text
+    )
+
+
+PREVIEW_LINES = 20
+
+
+def _change_preview(call: ToolCall) -> str:
+    """The text an edit removes and adds, or the start of a written file."""
+    if call.name == "edit":
+        old, new = call.args.get("old_string"), call.args.get("new_string")
+        if not isinstance(old, str) or not isinstance(new, str):
+            return ""
+        lines = [
+            ln for ln in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=1)
+            if not ln.startswith(("---", "+++", "@@"))
+        ]
+    elif call.name == "write" and isinstance(call.args.get("content"), str):
+        lines = ["+" + ln for ln in call.args["content"].splitlines()]
+    else:
+        return ""
+    shown = ["  " + _visible(ln[:200]) for ln in lines[:PREVIEW_LINES]]
+    if len(lines) > PREVIEW_LINES:
+        shown.append(f"  … {len(lines) - PREVIEW_LINES} more lines")
+    return "".join(ln + "\n" for ln in shown)
+
+
 def _describe_call(call: ToolCall) -> str:
     if call.name == "bash":
-        return f"bash: {call.args.get('command', '')}"
+        return f"bash: {_visible(str(call.args.get('command', '')))}"
     if call.name == "edit":
         old = call.args.get("old_string", "")
         new = call.args.get("new_string", "")
         old_n = len(old.splitlines()) if isinstance(old, str) else 0
         new_n = len(new.splitlines()) if isinstance(new, str) else 0
         every = " (all occurrences)" if call.args.get("replace_all") is True else ""
-        return f"edit {call.args.get('path', '')} (-{old_n} +{new_n} lines){every}"
+        return f"edit {_visible(str(call.args.get('path', '')))} (-{old_n} +{new_n} lines){every}"
     content = call.args.get("content", "")
-    size = len(content.encode("utf-8")) if isinstance(content, str) else 0
-    return f"write {call.args.get('path', '')} ({size} bytes)"
+    size = len(content.encode("utf-8", "replace")) if isinstance(content, str) else 0
+    return f"write {_visible(str(call.args.get('path', '')))} ({size} bytes)"
 
 
 def _make_approver() -> Callable[[ToolCall, str], bool | str]:
@@ -760,9 +799,9 @@ def _make_approver() -> Callable[[ToolCall, str], bool | str]:
     def approve(call: ToolCall, warning: str = "") -> bool | str:
         if not sys.stdin.isatty():
             return False
-        sys.stderr.write(_describe_call(call) + "\n")
+        sys.stderr.write(_describe_call(call) + "\n" + _change_preview(call))
         if warning:
-            sys.stderr.write(f"\033[31m⚠ {warning}\033[0m\n")
+            sys.stderr.write(f"\033[31m⚠ {_visible(warning)}\033[0m\n")
             sys.stderr.write("Allow? [y/N] ")
         else:
             scope = "this exact command" if call.name == "bash" else f"every {call.name}"
@@ -1117,7 +1156,7 @@ def main(argv: list[str] | None = None) -> int:
             with console.status("[cyan]Reading your login from Ardia…[/cyan]"):
                 auth_state = auth_manager.login()
         except AuthError as exc:
-            console.print(f"[red]Login failed:[/red] {exc}")
+            console.print(f"[red]Login failed:[/red] {escape(str(exc))}")
             return 1
         console.print(describe_login(auth_state))
         return 0 if auth_state.has_login else 1
@@ -1141,7 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.model:
                 resolved = resolve_model(args.model, models)
                 if not resolved:
-                    console.print(f"[red]Unknown model:[/red] {args.model}")
+                    console.print(f"[red]Unknown model:[/red] {escape(args.model)}")
                     console.print(
                         "[dim]Available:[/dim] " + ", ".join(m.slug for m in models)
                     )
@@ -1155,7 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.effort:
                 resolved_effort = resolve_effort(args.effort)
                 if not resolved_effort:
-                    console.print(f"[red]Unknown effort level:[/red] {args.effort}")
+                    console.print(f"[red]Unknown effort level:[/red] {escape(args.effort)}")
                     console.print(
                         "[dim]Available:[/dim] "
                         + ", ".join(opt.slug for opt in EFFORT_LEVELS)
@@ -1165,7 +1204,7 @@ def main(argv: list[str] | None = None) -> int:
 
             fallback, unknown = configured_fallback(saved, args.fallback, models)
             if unknown:
-                console.print(f"[yellow]Unknown fallback model(s) ignored:[/yellow] {', '.join(unknown)}")
+                console.print(f"[yellow]Unknown fallback model(s) ignored:[/yellow] {escape(', '.join(unknown))}")
 
             if args.list_models:
                 tmp_state = ChatState(
@@ -1248,7 +1287,7 @@ def main(argv: list[str] | None = None) -> int:
 
             _render_banner(state)
 
-            HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             prompt_session: PromptSession[str] = PromptSession(
                 history=FileHistory(str(HISTORY_FILE)),
                 completer=SlashCompleter(lambda: state.models),
@@ -1288,10 +1327,10 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         _stream_turn_interactive(state, text)
                 except (ApiError, AuthError, AgentError) as exc:
-                    console.print(f"[red]Error:[/red] {exc}\n")
+                    console.print(f"[red]Error:[/red] {escape(str(exc))}\n")
 
     except (AuthError, ApiError, AgentError) as exc:
-        console.print(f"[red]Error:[/red] {exc}")
+        console.print(f"[red]Error:[/red] {escape(str(exc))}")
         return 1
     except KeyboardInterrupt:
         return 130

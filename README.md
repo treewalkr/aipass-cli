@@ -58,9 +58,9 @@ uv run ge --no-agent                                                     # plain
 
 > Use `--no-web` whenever you use `--yes`, so text from web pages can't trigger commands.
 
-- At an approval prompt, `a` allows that command (or every edit/write) for the rest of the session.
-- Read-only commands such as `ls`, `cat`, `git status` and `git diff` run without asking. Add your own with `/allow uv run pytest`; `/allow` lists them.
-- Secret files (`.env`, `~/.ssh`, keys, credentials) are off limits, and files outside the current directory can't be changed.
+- Approval prompts show the command, or a preview of the change. There, `a` allows that command (or every edit/write) for the rest of the session.
+- Read-only commands such as `ls`, `cat`, `git status` and `git diff` run without asking. Add your own with `/allow uv run pytest`; `/allow` lists them. Searches that include hidden files (`grep -r`, `rg --hidden`) ask, since they could print secrets.
+- Secret files (`.env`, `~/.ssh`, keys, credentials) are off limits, and files outside the current directory or inside `.git` can't be changed.
 - Destructive commands (`rm -rf`, force push, `git reset --hard`, `sudo`…) always ask, and are refused under `--yes`.
 
 ## Use in pi

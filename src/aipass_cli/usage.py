@@ -85,7 +85,7 @@ class UsageStore:
 
     @contextlib.contextmanager
     def _file_lock(self) -> Iterator[None]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(self.path.with_suffix(".lock"), "a") as fh:
             if fcntl is not None:
                 fcntl.flock(fh, fcntl.LOCK_EX)

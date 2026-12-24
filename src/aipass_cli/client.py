@@ -113,18 +113,24 @@ class GeminiEnterpriseClient:
         retry_on_401: bool = True,
     ) -> dict[str, Any]:
         state = self.auth.get_state()
-        url = f"{state.api_base}/{method}"
-        resp = self._http.post(url, headers=self._headers(state), json=body)
-
-        if resp.status_code == 401 and retry_on_401:
-            state = self.auth.refresh()
+        try:
             url = f"{state.api_base}/{method}"
             resp = self._http.post(url, headers=self._headers(state), json=body)
+
+            if resp.status_code == 401 and retry_on_401:
+                state = self.auth.refresh()
+                url = f"{state.api_base}/{method}"
+                resp = self._http.post(url, headers=self._headers(state), json=body)
+        except httpx.TransportError as exc:
+            raise _network_error(method, exc) from exc
 
         if resp.status_code >= 400:
             raise ApiError(_format_http_error(method, resp), status_code=resp.status_code)
 
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise ApiError(f"{method}: the server sent a reply that is not JSON") from exc
         if isinstance(data, dict) and isinstance(data.get("error"), dict):
             err = data["error"]
             raise ApiError(
@@ -268,7 +274,8 @@ class GeminiEnterpriseClient:
 
         stream_req: dict[str, Any] = {
             "session": session_name,
-            "query": {"parts": [{"text": prompt}]},
+            # Half of a split emoji (a lone surrogate) cannot be sent as UTF-8.
+            "query": {"parts": [{"text": prompt.encode("utf-8", "replace").decode("utf-8")}]},
             "filter": "",
             "fileIds": [],
             "answerGenerationMode": "NORMAL",
@@ -301,6 +308,24 @@ class GeminiEnterpriseClient:
         retry_on_401: bool = True,
     ) -> Iterator[StreamEvent]:
         """Send a prompt and yield ``StreamEvent`` objects incrementally as they arrive."""
+        try:
+            yield from self._stream_message(
+                prompt, session_name=session_name, model_id=model_id,
+                web_search=web_search, effort=effort, retry_on_401=retry_on_401,
+            )
+        except httpx.TransportError as exc:
+            raise _network_error("widgetStreamAssist", exc) from exc
+
+    def _stream_message(
+        self,
+        prompt: str,
+        *,
+        session_name: str,
+        model_id: str,
+        web_search: bool,
+        effort: str | EffortOption | None,
+        retry_on_401: bool,
+    ) -> Iterator[StreamEvent]:
         state = self.auth.get_state()
         payload = self.build_stream_payload(
             config_id=state.config_id,
@@ -348,6 +373,11 @@ class GeminiEnterpriseClient:
                 for obj in parser.feed(text_chunk):
                     for ev in extract_events(obj):
                         yield ev
+
+
+def _network_error(method: str, exc: httpx.TransportError) -> ApiError:
+    """A connection failure as an ApiError (no status), so every caller reports or retries it."""
+    return ApiError(f"{method}: network error: {str(exc) or type(exc).__name__}")
 
 
 def _format_http_error(method: str, resp: httpx.Response) -> str:

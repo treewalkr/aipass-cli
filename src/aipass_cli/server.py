@@ -522,7 +522,7 @@ class Handler(BaseHTTPRequestHandler):
     # helpers
 
     def _json(self, status: int, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8", "replace")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -588,6 +588,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(UpstreamError(400, "invalid_request_error", f"invalid JSON: {exc}"))
         except BridgeError as exc:
             return self._error(UpstreamError(400, "invalid_request_error", str(exc)))
+        except (AttributeError, TypeError, RecursionError) as exc:
+            return self._error(UpstreamError(400, "invalid_request_error", f"malformed request: {exc}"))
 
         self.state.touch(+1)
         try:
@@ -633,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
                     first = _chunk(rid, created, req.model, {"role": "assistant", "content": ""})
                     self.wfile.write(f"data: {json.dumps(first)}\n\n".encode())
                 payload = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
-                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8", "replace"))
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError) as exc:
                 raise ClientGone() from exc

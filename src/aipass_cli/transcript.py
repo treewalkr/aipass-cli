@@ -43,7 +43,7 @@ class Transcript:
             if self._fh is None:
                 self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                self._fh = os.fdopen(fd, "a", encoding="utf-8")
+                self._fh = os.fdopen(fd, "a", encoding="utf-8", errors="replace")
             self._fh.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
             self._fh.flush()
         except OSError:

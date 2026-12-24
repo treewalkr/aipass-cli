@@ -15,7 +15,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, fstatSync, mkdirSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -130,6 +130,17 @@ function serverCommand(): { cmd: string; args: string[] } {
 let lastHealthy = 0;
 let starting: Promise<void> | undefined;
 
+/** The last "error: …" ge-serve logged after byte `from` (e.g. an expired login), with its details. */
+function startupError(from: number): string {
+	try {
+		const text = readFileSync(SERVER_LOG).subarray(from).toString("utf8");
+		const at = Math.max(text.startsWith("error: ") ? 0 : -1, text.lastIndexOf("\nerror: ") + 1 || -1);
+		return at < 0 ? "" : text.slice(at).trim().replace(/^error: /, "").slice(0, 500);
+	} catch {
+		return "";
+	}
+}
+
 async function startServer(): Promise<void> {
 	if (process.env.AIPASS_AUTOSTART === "0") {
 		throw new Error(`aipass server is not running at ${BASE_URL} and AIPASS_AUTOSTART=0`);
@@ -137,6 +148,7 @@ async function startServer(): Promise<void> {
 	const { cmd, args } = serverCommand();
 	mkdirSync(CACHE_DIR, { recursive: true, mode: 0o700 });
 	const log = openSync(SERVER_LOG, "a", 0o600);
+	const logStart = fstatSync(log).size;
 	const child = spawn(cmd, args, {
 		detached: true,
 		stdio: ["ignore", log, log],
@@ -157,7 +169,8 @@ async function startServer(): Promise<void> {
 		if (exited !== null) {
 			// Another pi session may have won the race for the port.
 			if (await isHealthy(1000)) return;
-			throw new Error(`ge-serve exited with code ${exited}; see ${SERVER_LOG}`);
+			const reason = startupError(logStart);
+			throw new Error(reason || `ge-serve exited with code ${exited}; see ${SERVER_LOG}`);
 		}
 		await new Promise((r) => setTimeout(r, 400));
 	}
