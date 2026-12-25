@@ -69,6 +69,12 @@ class JsonArrayStreamParser:
                 yield obj
 
 
+def is_keepalive(chunk: dict[str, Any]) -> bool:
+    """An empty message the server sends while it has nothing to say, or is stuck."""
+    resp = chunk.get("streamAssistResponse")
+    return isinstance(resp, dict) and "keepalive" in resp and "answer" not in resp
+
+
 def extract_events(chunk: dict[str, Any]) -> list[StreamEvent]:
     """Extract normalized display events from a single ``widgetStreamAssist`` chunk."""
     events: list[StreamEvent] = []

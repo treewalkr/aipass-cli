@@ -77,7 +77,11 @@ The background server starts by itself. Manage it with:
 scripts/serve.sh status | start | stop | restart | logs
 ```
 
-Run `scripts/serve.sh restart` after pulling new code. Conversations survive a restart or idle exit: the server remembers which Gemini chat holds each one (in `~/.cache/aipass-cli/sessions.json`) and deletes chats unused for 24 hours. `scripts/install-pi.sh --uninstall` removes the pi extension.
+Run `scripts/serve.sh restart` after pulling new code. Conversations survive a restart or idle exit: the server remembers which Gemini chat holds each one (in `~/.cache/aipass-cli/sessions.json`) and deletes chats unused for 24 hours. A reply with nothing new for 3 minutes is treated as stuck and retried (`ge-serve --stall-timeout`). `scripts/install-pi.sh --uninstall` removes the pi extension.
+
+## Saved logs
+
+Agent tasks and pi requests are logged to `~/.cache/aipass-cli/transcripts/`, readable only by you. Logs hold full prompts, including code. They are deleted after 14 days, and text that looks like a key, token or password is masked first. `--no-transcript` turns logging off.
 
 ## Interactive commands
 

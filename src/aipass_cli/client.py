@@ -17,10 +17,13 @@ from .models import (
     build_thinking_config,
     parse_models_from_widget_config,
 )
-from .stream_parser import JsonArrayStreamParser, StreamEvent, extract_events
+from .stream_parser import JsonArrayStreamParser, StreamEvent, extract_events, is_keepalive
 from .usage import UsageStore, is_quota_exhausted
 
 API_CLIENT_HEADER = "gemini-enterprise-classic/1.0.0"
+# A reply with nothing new for this long is stalled: healthy ones paused for up to 144s, stuck
+# ones for 15 minutes until the server gave up.
+DEFAULT_STALL_TIMEOUT = 180.0
 
 
 class ApiError(RuntimeError):
@@ -75,16 +78,18 @@ class GeminiEnterpriseClient:
         auth_manager: AuthManager | None = None,
         timeout: float = 300.0,
         usage: UsageStore | None = None,
-        read_timeout: float | None = None,
+        stall_timeout: float = DEFAULT_STALL_TIMEOUT,
     ) -> None:
         self.auth = auth_manager or AuthManager()
         # Counts every widgetStreamAssist request per model (None: don't count).
         self.usage = usage
         self._http = httpx.Client(
-            # read_timeout: longest silence allowed between bytes of a reply (default: timeout).
-            timeout=httpx.Timeout(connect=15.0, read=read_timeout or timeout, write=timeout, pool=15.0),
+            timeout=httpx.Timeout(connect=15.0, read=stall_timeout, write=timeout, pool=15.0),
             follow_redirects=True,
         )
+        # The read timeout sees only silence on the wire. A stuck server keeps sending
+        # keepalives, so _stream_message also times how long nothing else has arrived.
+        self._stall_timeout = stall_timeout
 
     def close(self) -> None:
         self._http.close()
@@ -369,8 +374,15 @@ class GeminiEnterpriseClient:
                 self.usage.record(model_id, "ok")
 
             parser = JsonArrayStreamParser()
+            last_progress = time.monotonic()
             for text_chunk in resp.iter_text():
                 for obj in parser.feed(text_chunk):
+                    if is_keepalive(obj):
+                        quiet = time.monotonic() - last_progress
+                        if quiet >= self._stall_timeout:
+                            raise ApiError(f"widgetStreamAssist: reply stalled, nothing new for {quiet:.0f}s")
+                        continue
+                    last_progress = time.monotonic()
                     for ev in extract_events(obj):
                         yield ev
 

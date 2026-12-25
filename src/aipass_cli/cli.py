@@ -1332,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
             _render_banner(state)
 
             HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            HISTORY_FILE.touch(mode=0o600)
+            HISTORY_FILE.chmod(0o600)  # holds your prompts; older versions left it readable
             prompt_session: PromptSession[str] = PromptSession(
                 history=FileHistory(str(HISTORY_FILE)),
                 completer=SlashCompleter(lambda: state.models),

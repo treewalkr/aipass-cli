@@ -7,6 +7,7 @@ module parses them, runs the tools locally and sends the results back in
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import os
@@ -255,6 +256,19 @@ def cut_fabricated_turn(text: str) -> tuple[str, bool]:
         if not any(a <= m.start() < b for a, b in skip):
             return text[: m.start()], True  # no rstrip: streamed text must stay a prefix
     return text, False
+
+
+def fabrication_started(chunks: list[str]) -> bool:
+    """True once a reply still streaming in has begun an invented turn, so reading on is a waste.
+
+    Call it after each chunk; it looks closely only when a marker has just arrived.
+    """
+    recent = "".join(chunks[-2:]) if len(chunks[-1]) >= 24 else "".join(chunks[-24:])
+    if not _FAKE_TURN_RE.search(recent):
+        return False
+    kept, cut = cut_fabricated_turn("".join(chunks))
+    # An open code fence may still close, which makes the marker an example.
+    return cut and len(re.findall(r"^[ \t]*```", kept, re.MULTILINE)) % 2 == 0
 
 
 def _strip_spans(text: str, spans: list[tuple[int, int]]) -> str:
@@ -706,17 +720,21 @@ def run_agent_turn(
             attempt += 1
             chunks: list[str] = []
             try:
-                for ev in client.stream_message(
+                stream = client.stream_message(
                     msg,
                     session_name=session_name,
                     model_id=current,
                     web_search=config.web_search,
                     effort=config.effort,
-                ):
-                    if ev.kind == "text":
-                        chunks.append(ev.text)
-                    elif ev.kind == "error":
-                        raise _RetryableError(ev.text)
+                )
+                with contextlib.closing(stream):
+                    for ev in stream:
+                        if ev.kind == "text" and ev.text:
+                            chunks.append(ev.text)
+                            if fabrication_started(chunks):
+                                break
+                        elif ev.kind == "error":
+                            raise _RetryableError(ev.text)
                 reply = "".join(chunks)
                 if not reply.strip():
                     raise _RetryableError("empty reply from Gemini Enterprise")

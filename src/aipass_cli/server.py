@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import agent as agent_mod
-from .agent import _RetryableError, _is_retryable
+from .agent import _RetryableError, _is_retryable, fabrication_started
 from .auth import (
     AUTH_CACHE_FILE,
     DEFAULT_CACHE_DIR,
@@ -63,7 +63,7 @@ from .bridge import (
     resolve_reasoning_effort,
     split_tail,
 )
-from .client import ApiError, GeminiEnterpriseClient
+from .client import DEFAULT_STALL_TIMEOUT, ApiError, GeminiEnterpriseClient
 from .models import EFFORT_LEVELS, EffortOption, ModelOption, resolve_effort, resolve_model
 from .transcript import TRANSCRIPT_DIR, Transcript
 from .settings import SETTINGS_FILE, load_settings
@@ -268,6 +268,10 @@ class Bridge:
                             if out:
                                 emit("text", out)
                                 emitted_any = True
+                            if fabrication_started(raw):
+                                self.log("fabrication_stopped", request_id=request_id,
+                                         raw_chars=sum(map(len, raw)))
+                                break
                         elif ev.kind == "error":
                             raise _RetryableError(ev.text)
                 if not raw and not thoughts:
@@ -717,10 +721,6 @@ def write_catalog(models: list[ModelOption], context_window: int, max_tokens: in
 
 # --- CLI ------------------------------------------------------------------------
 
-# A reply silent this long is treated as stalled and retried. Upstream stalls of 5+ minutes
-# were seen with several requests in flight; healthy replies went quiet for up to ~80s.
-DEFAULT_STALL_TIMEOUT = 180.0
-
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ge-serve", description="OpenAI-compatible local server for Gemini Enterprise.")
@@ -742,7 +742,7 @@ def _build_parser() -> argparse.ArgumentParser:
                    help="Comma-separated models to try when a model's daily quota runs out "
                    "(default: settings.json \"fallback\", else neon,3.5-flash; \"\" disables).")
     p.add_argument("--stall-timeout", type=float, default=DEFAULT_STALL_TIMEOUT, metavar="SECONDS",
-                   help="Retry a reply after this long with no data from Gemini (default: %(default)s).")
+                   help="Retry a reply after this long with nothing new from Gemini (default: %(default)s).")
     p.add_argument("--no-trim-child-tools", action="store_true",
                    help="Give T3 delegated children every tool, including orchestration and admin ones.")
     p.add_argument("--no-t3-delegate", action="store_true",
@@ -763,7 +763,7 @@ def main(argv: list[str] | None = None) -> int:
 
     auth = LockedAuth(AuthManager(cache_path=AUTH_CACHE_FILE))
     client = GeminiEnterpriseClient(auth_manager=auth, usage=UsageStore(),  # type: ignore[arg-type]
-                                    read_timeout=args.stall_timeout)
+                                    stall_timeout=args.stall_timeout)
     try:
         auth.get_state()
     except AuthError as exc:

@@ -307,7 +307,7 @@ def test_trim_child_tools_only_for_t3_children():
 def test_client_read_timeout_is_separate():
     from aipass_cli.client import GeminiEnterpriseClient
 
-    c = GeminiEnterpriseClient(read_timeout=120.0)
+    c = GeminiEnterpriseClient(stall_timeout=120.0)
     assert c._http.timeout.read == 120.0 and c._http.timeout.write == 300.0
     c.close()
 
