@@ -7,14 +7,17 @@ Decides, before a tool runs, whether to allow it, ask the user, or refuse:
   (its config and hooks run commands);
 - read-only mode refuses ``edit``, ``write`` and ``bash``;
 - ``bash`` commands on a safe allowlist run without asking, but only as plain commands
-  (no ``;``, pipes, redirects, substitutions or globs) that touch no secret files;
+  (no ``;``, pipes, redirects, substitutions or globs) that touch no secret files; for
+  ``rg`` and ``git diff/show/log``, the files they would print are listed and checked first;
 - destructive ``bash`` commands are flagged when asking and refused under ``--yes``.
 """
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -168,6 +171,79 @@ def allowlisted(command: str, extra: tuple[str, ...] | list[str] = ()) -> str | 
     return None
 
 
+# --- commands that print files they do not name ------------------------------------
+
+LISTING_TIMEOUT_S = 5.0
+_NAME_OPTIONS = ("--name-only", "--name-status")
+_GIT_PRINTERS = (["git", "diff"], ["git", "show"], ["git", "log"])
+# ``git log`` with nothing but these prints no file contents, so it needs no check.
+_LOG_WITHOUT_CONTENTS = re.compile(
+    r"-\d+|-n\d*|--(oneline|stat|shortstat|numstat|graph|all|abbrev-commit|reverse|follow|merges|"
+    r"no-merges|first-parent|name-only|name-status)|"
+    r"--(decorate|format|pretty|author|since|until|after|before|grep|date|max-count)(=.*)?"
+)
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class ListingFailed(Exception):
+    """The files a command would print could not be listed."""
+
+
+def _run_listing(argv: list[str], cwd: Path) -> str:
+    try:
+        proc = subprocess.run(
+            argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, timeout=LISTING_TIMEOUT_S,
+            env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise ListingFailed(str(exc)) from exc
+    if proc.returncode not in (0, 1):  # 1: no match (rg), differences found (git)
+        raise ListingFailed(proc.stderr.decode("utf-8", "replace"))
+    return proc.stdout.decode("utf-8", "replace")
+
+
+def printed_secret(command: str, cwd: Path) -> str | None:
+    """A secret file whose contents ``rg`` or ``git diff/show/log`` would print, if any.
+
+    Runs the same command in its "names only" form, so paths, revisions and ignore rules
+    count exactly as they will for the real one. Raises ListingFailed when that fails.
+    """
+    words = _tokens(command) or []
+    if words[:1] == ["rg"]:
+        if "--" in words:
+            raise ListingFailed("cannot tell options from patterns")
+        out = _run_listing([*words, "--files-with-matches", "--color=never"], cwd)
+    elif words[:2] in _GIT_PRINTERS:
+        sub, args = words[1], words[2:]
+        options = args[: args.index("--")] if "--" in args else args
+        if sub == "log" and all(_LOG_WITHOUT_CONTENTS.fullmatch(w) for w in options if w.startswith("-")):
+            return None
+        for word in options:
+            # A bare object id can be a file's contents, printed without any name.
+            if re.fullmatch(r"[0-9a-fA-F]{4,64}", word):
+                kind = _run_listing(["git", "rev-parse", "--verify", "--quiet", f"{word}^{{commit}}"], cwd)
+                if not kind.strip():
+                    raise ListingFailed(f"{word} is not a commit")
+        names = [] if any(o in options for o in _NAME_OPTIONS) else ["--name-only"]
+        if names and sub != "diff":
+            names.append("--format=")
+        out = _run_listing(["git", "-c", "core.quotePath=false", sub, *names, *args], cwd)
+    else:
+        return None
+    for line in _ANSI.sub("", out).splitlines():
+        for name in {line, line.split("\t")[-1]}:
+            name = name.strip().strip('"')
+            if not name:
+                continue
+            try:
+                reason = secret_reason((cwd / name).resolve())
+            except (OSError, ValueError, RuntimeError):
+                continue
+            if reason:
+                return f"{name}: {reason}"
+    return None
+
+
 # --- decisions -------------------------------------------------------------------
 
 
@@ -219,6 +295,12 @@ class Policy:
             command = args.get("command", "") if isinstance(args.get("command"), str) else ""
             danger = destructive_reason(command)
             secret = secret_reference(command, self.cwd)
+            rule = allowlisted(command, self.bash_allow)
+            if rule in SAFE_COMMANDS and not secret and command not in self.session_allow:
+                try:
+                    secret = printed_secret(command, self.cwd)
+                except ListingFailed:
+                    rule = None  # unknown: treat it like any other command
             warning = "; ".join(w for w in (danger and f"destructive: {danger}", secret and f"touches a secret file: {secret}") if w)
             if warning:
                 if self.auto_approve:
@@ -230,7 +312,6 @@ class Policy:
                 return Decision("ask", warning=warning)
             if command in self.session_allow:
                 return Decision("allow", "allowed earlier this session")
-            rule = allowlisted(command, self.bash_allow)
             if rule:
                 return Decision("allow", f"allowlisted: {rule}")
             return Decision("allow") if self.auto_approve else Decision("ask")

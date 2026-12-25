@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -279,3 +281,73 @@ def test_refusals_are_logged_as_tool_errors(ws, fake_client_factory):
     t.close()
     [result] = [r for r in read_transcript(ws.parent / "t.jsonl") if r["type"] == "tool_result"]
     assert result["is_error"] and "Secret files are off limits" in result["output"]
+
+
+# --- commands that print files they do not name ------------------------------------
+
+
+def _git(root, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=root, check=True, capture_output=True)
+
+
+@pytest.fixture
+def leaky(tmp_path):
+    """A repository with a committed secret, removed again in the last commit."""
+    root = tmp_path / "leaky"
+    (root / "conf").mkdir(parents=True)
+    _git(root, "init", "-q")
+    (root / "app.py").write_text("KEY = 1\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "clean")
+    (root / "conf" / "credentials.json").write_text("KEY = hunter2\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "oops")
+    (root / "conf" / "credentials.json").unlink()
+    (root / "app.py").write_text("KEY = 2\n")
+    _git(root, "commit", "-qam", "remove it")
+    return root
+
+
+def ask(root, command, **kw):
+    return Policy(root, **kw).decide("bash", {"command": command})
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git show", "git show HEAD~1", "git show --stat HEAD~1", "git log -p", "git log --patch --oneline", "git log -U3 -1",
+     "git diff HEAD~2 HEAD~1", "git diff HEAD~1", "git diff --name-status HEAD~1", "git diff HEAD~1 -- conf"],
+)
+def test_git_commands_that_print_a_committed_secret_ask(leaky, command):
+    decision = ask(leaky, command)
+    assert decision.action == "ask" and "credentials.json" in decision.warning
+    assert ask(leaky, command, auto_approve=True).action == "deny"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["git diff", "git show HEAD~2", "git diff HEAD~1 -- app.py", "git log --oneline -5", "git log --stat -n 3",
+     "git log -p -- app.py", "git log --format=%s", "git status"],
+)
+def test_git_commands_that_print_no_secret_still_run(leaky, command):
+    assert ask(leaky, command).action == "allow"
+
+
+def test_a_bare_blob_id_asks(leaky):
+    blob = subprocess.run(["git", "rev-parse", "HEAD~1:conf/credentials.json"], cwd=leaky, capture_output=True, text=True)
+    commit = subprocess.run(["git", "rev-parse", "HEAD~2"], cwd=leaky, capture_output=True, text=True)
+    assert ask(leaky, f"git show {blob.stdout.strip()}").action == "ask"
+    assert ask(leaky, f"git show {commit.stdout.strip()}").action == "allow"
+
+
+def test_unknown_listing_asks_but_an_explicit_rule_or_answer_wins(tmp_path, leaky):
+    assert ask(tmp_path, "git diff no-such-rev").action == "ask"
+    assert ask(leaky, "git log -p", session_allow={"git log -p"}).action == "allow"
+
+
+@pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep not installed")
+def test_rg_asks_only_when_a_secret_file_matches(leaky):
+    (leaky / "server.key").write_text("KEY\n")
+    assert ask(leaky, "rg KEY").action == "ask"
+    assert ask(leaky, "rg --count KEY .").action == "ask"
+    assert ask(leaky, "rg KEY app.py").action == "allow"
+    assert ask(leaky, "rg nothing-matches-this").action == "allow"

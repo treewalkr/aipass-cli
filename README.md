@@ -60,7 +60,7 @@ uv run ge --no-agent                                                     # plain
 
 - The project's `AGENTS.md` (or `CLAUDE.md`) is followed: one file per directory, from the repository root down to the current one. Files in your home folder for other agents (`~/.pi`, `~/.claude`) are not read. `--no-context-files` turns this off. It applies only to `ge`: pi and T3 Code load these files themselves.
 - Approval prompts show the command, or a preview of the change. There, `a` allows that command (or every edit/write) for the rest of the session.
-- Read-only commands such as `ls`, `cat`, `git status` and `git diff` run without asking. Add your own with `/allow uv run pytest`; `/allow` lists them. Searches that include hidden files (`grep -r`, `rg --hidden`) ask, since they could print secrets.
+- Read-only commands such as `ls`, `cat`, `git status` and `git diff` run without asking. Add your own with `/allow uv run pytest`; `/allow` lists them. Searches that include hidden files (`grep -r`, `rg --hidden`) ask, since they could print secrets. So do `rg`, `git diff`, `git show` and `git log -p` when a secret file is among the files they would print.
 - Secret files (`.env`, `~/.ssh`, keys, credentials) are off limits, and files outside the current directory or inside `.git` can't be changed.
 - Destructive commands (`rm -rf`, force push, `git reset --hard`, `sudo`…) always ask, and are refused under `--yes`.
 
