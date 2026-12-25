@@ -32,6 +32,9 @@ DEFAULT_CACHE_DIR = Path.home() / ".cache" / "aipass-cli"
 AUTH_CACHE_FILE = DEFAULT_CACHE_DIR / "auth.json"
 ARDIA_SESSION_NAME = "aipass-cli-auth"
 EXPIRY_MARGIN_SECONDS = 120
+# Warn this long before the login runs out. It cannot be extended from here: only entering
+# Gemini Enterprise from AiPass creates a new one.
+LOGIN_WARN_SECONDS = 2 * 3600
 SESSION_COOKIE = "__Secure-C_SES"
 LOGIN_COOKIES = (SESSION_COOKIE, "__Host-C_OSES")
 XSRF_FIELDS = ("xsrfToken", "keyId", "issuedAt", "expirationTime")
@@ -138,6 +141,18 @@ def parse_iso_epoch(value: str) -> int:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return int(dt.timestamp())
+
+
+def login_warning(seconds_left: float | None) -> str:
+    """What to tell the user when the saved login is about to run out, else ""."""
+    if seconds_left is None or seconds_left > LOGIN_WARN_SECONDS:
+        return ""
+    minutes = round(seconds_left / 60)
+    when = f"runs out in about {minutes} min" if minutes > 0 else "has run out"
+    return (
+        f"Your Gemini Enterprise login {when}. To renew it, open AiPass in Ardia, click "
+        "'ใช้งาน Gemini Enterprise', then run `ge login`."
+    )
 
 
 def parse_gemini_enterprise_url(url: str) -> tuple[str, str, str | None, str | None]:
@@ -399,6 +414,16 @@ class AuthManager:
         self.save_cached(state)
         return state
 
+    def login_seconds_left(self) -> float | None:
+        """Seconds until the saved login runs out; None when unknown. Reads only the cache file."""
+        state = self.load_cached() or self._state
+        if state is None or not state.has_login:
+            return None
+        try:
+            return parse_iso_epoch(state.login_expires) - time.time()
+        except ValueError:
+            return None
+
     def logout(self) -> None:
         """Forget the saved login and signing key."""
         self._state = None
@@ -509,6 +534,9 @@ class LockedAuth:
     def login(self) -> AuthState:
         with self._lock:
             return self._inner.login()
+
+    def login_seconds_left(self) -> float | None:
+        return self._inner.login_seconds_left()  # no lock: must not wait for a slow refresh
 
     def logout(self) -> None:
         with self._lock:

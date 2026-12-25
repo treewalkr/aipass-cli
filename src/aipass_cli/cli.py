@@ -31,7 +31,15 @@ from rich.table import Table
 from rich.text import Text
 
 from .agent import AgentConfig, AgentError, ToolCall, run_agent_turn
-from .auth import AUTH_CACHE_FILE, DEFAULT_CACHE_DIR, AuthError, AuthManager, AuthState, parse_iso_epoch
+from .auth import (
+    AUTH_CACHE_FILE,
+    DEFAULT_CACHE_DIR,
+    AuthError,
+    AuthManager,
+    AuthState,
+    login_warning,
+    parse_iso_epoch,
+)
 from .client import ApiError, GeminiEnterpriseClient, SessionSummary
 from .models import (
     DEFAULT_MODELS,
@@ -42,6 +50,7 @@ from .models import (
     resolve_model,
 )
 from .policy import SAFE_COMMANDS
+from .project_context import load_context_files, render_context
 from .settings import SETTINGS_FILE, load_settings, save_settings
 from .stream_parser import StreamEvent
 from .transcript import TRANSCRIPT_DIR, Transcript
@@ -147,6 +156,10 @@ class ChatState:
     session_allow: set[str] = field(default_factory=set)
     # Model ids tried in order when the current model's daily quota runs out.
     fallback: tuple[str, ...] = ()
+    # Load AGENTS.md / CLAUDE.md in agent mode.
+    context_files: bool = True
+    # (session, text) of the project instructions last sent: they go out once per session.
+    instructions_sent: tuple[str, str] | None = None
 
 
 def _extract_thought_headline(thought_text: str) -> str:
@@ -191,6 +204,11 @@ def _render_banner(state: ChatState) -> None:
     state.console.print(Panel(body, border_style="cyan", padding=(0, 1)))
 
 
+def _login_seconds_left(client: GeminiEnterpriseClient) -> float | None:
+    check = getattr(getattr(client, "auth", None), "login_seconds_left", None)
+    return check() if check else None
+
+
 def describe_login(auth_state: AuthState) -> str:
     """One line saying whether Ardia is still needed and when to sign in again."""
     if not auth_state.has_login:
@@ -206,7 +224,8 @@ def describe_login(auth_state: AuthState) -> str:
     when = datetime.fromtimestamp(expires).strftime("%a %H:%M")
     return (
         f"[green]Login saved.[/green] You can close Ardia; "
-        f"run `ge login` again after {when} (in about {hours}h)."
+        f"it lasts until {when} (about {hours}h). After that, enter Gemini Enterprise from AiPass "
+        "in Ardia and run `ge login` again."
     )
 
 
@@ -851,8 +870,12 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
         with state.console.status("[dim]Creating session…[/dim]"):
             state.session_name = state.client.create_session()
 
+    files = load_context_files(Path.cwd()) if state.context_files else []
+    instructions = render_context(files)
+    already_sent = state.instructions_sent == (state.session_name, instructions)
     config = AgentConfig(
         cwd=os.getcwd(),
+        instructions="" if already_sent else instructions,
         max_steps=state.max_steps,
         auto_approve=False,
         web_search=state.web_search,
@@ -866,6 +889,8 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
     start = time.monotonic()
     transcript = _new_transcript(state.save_transcripts)
     state.console.print()
+    if files and not already_sent:
+        state.console.print(Text("Following " + ", ".join(f.label for f in files), style="dim"))
     try:
         result = run_agent_turn(
             state.client,
@@ -882,6 +907,7 @@ def _stream_agent_turn(state: ChatState, prompt: str) -> None:
     finally:
         if transcript is not None:
             transcript.close()
+    state.instructions_sent = (state.session_name, instructions)
     if result.model_id != state.current_model.model_id:
         # Quota fallback happened: stay on the model that worked for the rest of the session.
         state.current_model = next(
@@ -968,6 +994,10 @@ def _toolbar_text(state: ChatState, width: int) -> FormattedText:
     else:
         mode = [("class:tb.plain", "▸▸ plain chat")]
     web_style = "class:tb.on" if state.web_search else "class:tb.dim"
+    seconds_left = _login_seconds_left(state.client)
+    if login_warning(seconds_left):
+        minutes = max(0, round(seconds_left / 60))
+        mode.append(("class:tb.quota", f" · login ends in {minutes} min" if minutes else " · login ended"))
     left = mode + [
         ("class:tb.dim", " (shift+tab to toggle) · web "),
         (web_style, "on" if state.web_search else "off"),
@@ -1111,6 +1141,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Agent mode: only read, grep and glob; never edit, write or run commands.",
     )
     parser.add_argument(
+        "--no-context-files",
+        action="store_true",
+        help="Agent mode: don't load the project's AGENTS.md / CLAUDE.md.",
+    )
+    parser.add_argument(
         "--max-steps",
         type=int,
         default=12,
@@ -1171,6 +1206,10 @@ def main(argv: list[str] | None = None) -> int:
                 client.auth.refresh()
             else:
                 client.auth.get_state()
+
+            warning = login_warning(_login_seconds_left(client))
+            if warning:
+                sys.stderr.write(f"[login] {warning}\n")
 
             models = client.list_models()
             saved = load_settings(SETTINGS_FILE)
@@ -1233,8 +1272,12 @@ def main(argv: list[str] | None = None) -> int:
                     detail = client.get_session(args.session)
                     session_full_name = detail.name
                 if args.agent:
+                    files = [] if args.no_context_files else load_context_files(Path.cwd())
+                    if files:
+                        sys.stderr.write(f"[context] {', '.join(f.label for f in files)}\n")
                     agent_config = AgentConfig(
                         cwd=os.getcwd(),
+                        instructions=render_context(files),
                         max_steps=args.max_steps,
                         auto_approve=args.yes,
                         web_search=not args.no_web,
@@ -1280,6 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
                 read_only=args.read_only,
                 bash_allow=_saved_bash_allow(saved),
                 fallback=fallback,
+                context_files=not args.no_context_files,
             )
 
             if args.session:

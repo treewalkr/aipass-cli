@@ -134,6 +134,8 @@ class AgentConfig:
     session_allow: set[str] = field(default_factory=set)
     # Model ids to switch to, in order, when the current model's daily quota runs out.
     fallback: tuple[str, ...] = ()
+    # Rendered AGENTS.md / CLAUDE.md text to send with the task ("": none).
+    instructions: str = ""
 
 
 @dataclass
@@ -646,6 +648,8 @@ def run_agent_turn(
             "\n\nRead-only mode is on: only read, grep and glob will run. edit, write and bash "
             "are refused, so do not call them; describe the changes instead."
         )
+    if config.instructions:
+        preamble += f"\n\n{config.instructions}"
     policy = Policy(
         cwd,
         auto_approve=config.auto_approve,

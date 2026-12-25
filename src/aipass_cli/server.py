@@ -33,7 +33,14 @@ from typing import Any, Callable
 
 from . import agent as agent_mod
 from .agent import _RetryableError, _is_retryable
-from .auth import AUTH_CACHE_FILE, DEFAULT_CACHE_DIR, AuthError, AuthManager, LockedAuth
+from .auth import (
+    AUTH_CACHE_FILE,
+    DEFAULT_CACHE_DIR,
+    AuthError,
+    AuthManager,
+    LockedAuth,
+    login_warning,
+)
 from .bridge import (
     BridgeError,
     ChatRequest,
@@ -552,9 +559,10 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].rstrip("/")
         if path == "/health":
             st = self.state
+            left = getattr(getattr(st.bridge.client, "auth", None), "login_seconds_left", lambda: None)()
             return self._json(200, {
                 "status": "ok", "models": len(st.bridge.models), "cached_sessions": len(st.bridge.sessions),
-                "in_flight": st.in_flight, "pid": os.getpid(),
+                "in_flight": st.in_flight, "pid": os.getpid(), "login_warning": login_warning(left),
             })
         if path in ("/v1/models", "/models"):
             return self._json(200, self.state.models_payload())

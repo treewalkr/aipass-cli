@@ -17,7 +17,7 @@ Open AiPass (https://de.aipass.net/chat) in the **Ardia** browser, click "ใช
 uv run ge login
 ```
 
-This saves your Gemini Enterprise login cookies in `~/.cache/aipass-cli/auth.json` (readable only by you), so you can close Ardia. The login lasts about a day; `ge login` prints when it runs out. After that, open Ardia and run `ge login` again. If Ardia happens to be open when the login runs out, `ge` renews it by itself.
+This saves your Gemini Enterprise login cookies in `~/.cache/aipass-cli/auth.json` (readable only by you), so you can close Ardia. The login lasts about a day; `ge login` prints when it runs out. `ge` and pi warn you from two hours before. Nothing can extend it: to get a new one, enter Gemini Enterprise from AiPass in Ardia again. While Ardia is open, `ge` then picks the new login up by itself when the old one runs out; otherwise run `ge login`.
 
 `uv run ge logout` deletes the saved login.
 
@@ -58,6 +58,7 @@ uv run ge --no-agent                                                     # plain
 
 > Use `--no-web` whenever you use `--yes`, so text from web pages can't trigger commands.
 
+- The project's `AGENTS.md` (or `CLAUDE.md`) is followed: one file per directory, from the repository root down to the current one. Files in your home folder for other agents (`~/.pi`, `~/.claude`) are not read. `--no-context-files` turns this off. It applies only to `ge`: pi and T3 Code load these files themselves.
 - Approval prompts show the command, or a preview of the change. There, `a` allows that command (or every edit/write) for the rest of the session.
 - Read-only commands such as `ls`, `cat`, `git status` and `git diff` run without asking. Add your own with `/allow uv run pytest`; `/allow` lists them. Searches that include hidden files (`grep -r`, `rg --hidden`) ask, since they could print secrets.
 - Secret files (`.env`, `~/.ssh`, keys, credentials) are off limits, and files outside the current directory or inside `.git` can't be changed.

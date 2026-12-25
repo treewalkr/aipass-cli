@@ -95,9 +95,15 @@ function readCatalog(): CatalogModel[] | undefined {
 	}
 }
 
+const LOGIN_WARN_EVERY_MS = 30 * 60_000;
+let loginWarning = ""; // from the last health check: the saved login is about to run out
+let lastLoginWarning = 0;
+
 async function isHealthy(timeoutMs = 1500): Promise<boolean> {
 	try {
 		const res = await fetch(`${BASE_URL}/health`, { headers: authHeaders(), signal: AbortSignal.timeout(timeoutMs) });
+		const body = (await res.json().catch(() => ({}))) as { login_warning?: string };
+		loginWarning = body.login_warning ?? "";
 		return res.ok;
 	} catch {
 		return false;
@@ -210,6 +216,10 @@ export default async function aipass(pi: ExtensionAPI) {
 	pi.on("before_provider_request", async (_event, ctx) => {
 		if (ctx.model?.provider !== PROVIDER) return undefined;
 		await ensureServer();
+		if (loginWarning && Date.now() - lastLoginWarning > LOGIN_WARN_EVERY_MS) {
+			lastLoginWarning = Date.now();
+			ctx.ui?.notify?.(`aipass: ${loginWarning}`, "warning");
+		}
 		return undefined;
 	});
 
