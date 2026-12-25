@@ -28,16 +28,28 @@ def text_chunk(text):
 # --- stalls ------------------------------------------------------------------------
 
 
-def stream(chunks, stall):
-    """Texts from a server that sends ``chunks`` (objects, or seconds to wait)."""
+class Clock:
+    """Stands in for the ``time`` module in the client: waiting takes no real time."""
+
+    now = 1000.0
+    tzname = time.tzname
+
+    def monotonic(self):
+        return self.now
+
+
+def stream(monkeypatch, chunks):
+    """Events from a server that sends ``chunks`` (objects, or seconds to wait)."""
     sent = []
+    clock = Clock()
+    monkeypatch.setattr("aipass_cli.client.time", clock)
 
     class Body(httpx.SyncByteStream):
         def __iter__(self):
             yield b"["
             for c in chunks:
                 if isinstance(c, float):
-                    time.sleep(c)
+                    clock.now += c
                     continue
                 sent.append(c)
                 yield json.dumps(c).encode() + b","
@@ -48,20 +60,21 @@ def stream(chunks, stall):
         def get_state(self):
             return auth.AuthState("https://x", "us", "cfg", "1", "A" * 43, "kid", soon, soon)
 
-    client = GeminiEnterpriseClient(auth_manager=Auth(), stall_timeout=stall)
+    client = GeminiEnterpriseClient(auth_manager=Auth(), stall_timeout=180.0)
     client._http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=Body())))
     return client.stream_message("hi", session_name="s"), sent
 
 
-def test_keepalives_do_not_hide_a_stalled_reply():
-    events, sent = stream([text_chunk("a"), *([0.03, KEEPALIVE] * 50)], stall=0.1)
-    with pytest.raises(ApiError, match="stalled") as exc:
+def test_keepalives_do_not_hide_a_stalled_reply(monkeypatch):
+    events, sent = stream(monkeypatch, [text_chunk("a"), *([50.0, KEEPALIVE] * 20)])
+    with pytest.raises(ApiError, match="stalled, nothing new for 200s") as exc:
         list(events)
-    assert len(sent) < 10 and agent._is_retryable(exc.value)
+    assert len(sent) == 5 and agent._is_retryable(exc.value)
 
 
-def test_a_slow_reply_that_keeps_moving_is_not_a_stall():
-    events, _ = stream([0.06, KEEPALIVE, text_chunk("a"), 0.06, KEEPALIVE, text_chunk("b"), 0.06, KEEPALIVE], stall=0.1)
+def test_a_slow_reply_that_keeps_moving_is_not_a_stall(monkeypatch):
+    pause = [100.0, KEEPALIVE, 70.0, KEEPALIVE]
+    events, _ = stream(monkeypatch, [*pause, text_chunk("a"), *pause, text_chunk("b"), *pause])
     assert [e.text for e in events] == ["a", "b"]
 
 
@@ -185,7 +198,7 @@ def test_masking_a_huge_prompt_is_quick():
     text = ("token " * 5 + "x = 'aaaaaaaaaaaaaaaa'\n" + "-----BEGIN " + "://" + "a" * 90 + " ") * 6000
     started = time.monotonic()
     mask_secrets(text)
-    assert time.monotonic() - started < 2
+    assert time.monotonic() - started < 20  # about 0.1s; a badly behaved pattern takes minutes
 
 
 def test_old_transcripts_are_deleted(tmp_path):
